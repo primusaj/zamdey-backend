@@ -1,0 +1,404 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================
+// 1. GLOBAL ENUMS
+// ==========================================
+
+enum Role {
+  ADMIN
+  RESTAURANT
+  RIDER
+  CUSTOMER
+}
+
+enum AccountStatus {
+  PENDING       // 1. Signed up, waiting for Admin approval
+  ACTIVE        // 2. Approved & Commission Set (Can operate)
+  SUSPENDED     // 3. Banned by Admin
+  REJECTED      // 4. Application Denied
+}
+
+enum OrderStatus {
+  PENDING             // Customer placed order
+  CONFIRMED           // Restaurant accepted
+  PREPARING           // Kitchen cooking
+  READY_FOR_PICKUP    // 🚀 THE TRIGGER: Food Ready (Broadcasts to entire Zone Fleet)
+  ACCEPTED            // 🔒 THE LOCK: A specific Rider claimed it
+  REJECTED_BY_RIDER   // Rider declined or Admin forcefully unassigned them
+  PICKED_UP           // 🤝 THE HANDSHAKE: Both parties confirmed handover
+  ON_THE_WAY          // Moving to customer
+  DELIVERED           // Completed (Triggers Financial Split)
+  CANCELLED           // Cancelled
+}
+
+enum PaymentStatus {
+  PENDING       // Waiting for customer to enter MoMo PIN
+  IN_ESCROW     // Payment cleared, held by Platform safely
+  SETTLED       // Split and disbursed to Vendor/Rider
+  FAILED        // Transaction failed or cancelled
+}
+
+enum PayoutRequestStatus {
+  PENDING       // Request submitted by vendor, awaiting admin execution
+  COMPLETED     // Admin processed transfer via PawaPay successfully
+  CANCELLED     // Admin or Vendor rejected the payout request
+}
+
+enum RiderStatus {
+  OFFLINE       // Not working
+  AVAILABLE     // In the pool, listening for Broadcasts
+  ON_DELIVERY   // THE LOCK: Currently handling an active batch (Cannot accept new broadcasts)
+}
+
+enum TransactionType {
+  DEPOSIT             // External money coming in (MoMo)
+  PAYOUT              // Withdrawal to User
+  ORDER_EARNING       // + Money for User (Delivery or Food)
+  PLATFORM_FEE        // + Money for Admin (Commission)
+}
+
+// 🔔 NEW: Notification Categories
+enum NotificationType {
+  ORDER_UPDATE
+  PAYOUT_UPDATE
+  SYSTEM_ALERT
+  PROMO
+}
+
+// ==========================================
+// 2. USERS & AUTH
+// ==========================================
+
+model User {
+  id            String   @id @default(uuid())
+  full_name     String
+  email         String   @unique
+  password_hash String
+  phone         String?  // Login Phone
+  role          Role     @default(CUSTOMER)
+  
+  // 🔔 NEW: Expo Push Token for mobile background notifications
+  push_token    String?
+  
+  // Relations
+  admin_profile       AdminProfile?
+  restaurant_profile  RestaurantProfile?
+  rider_profile       RiderProfile?
+  customer_profile    CustomerProfile?
+  notifications       Notification[]     // 🔔 NEW: Link to user's notification history
+    
+  created_at    DateTime @default(now())
+  updated_at    DateTime @updatedAt
+}
+
+// ==========================================
+// 3. PROFILES (The "Apps")
+// ==========================================
+
+model AdminProfile {
+  id        String @id @default(uuid())
+  user_id   String @unique
+  user      User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+}
+
+model RestaurantProfile {
+  id                   String            @id @default(uuid())
+  user_id              String            @unique
+  user                 User              @relation(fields: [user_id], references: [id], onDelete: Cascade)
+    
+  // 🚦 Gatekeeper Workflow
+  account_status       AccountStatus     @default(PENDING)
+  id_card_front_url    String?        
+  id_card_back_url     String?        
+  
+  // 🏢 Core Identity & Visuals
+  restaurant_name      String
+  slogan               String?            
+  description          String?           @db.Text
+  logo_url             String?
+  cover_image          String?
+  
+  // 📍 Location & Discovery
+  address              String?
+  phone                String?
+  tags                 String[]          @default([]) 
+  zone_id              String?
+  zone                 Zone?             @relation(fields: [zone_id], references: [id])
+
+  // ⏱️ Operations
+  is_open              Boolean           @default(false)
+  operating_hours      String?           
+  prep_time            String?           @default("20-40 min")
+  minimum_order_value  Float             @default(0.0) 
+  rating               Float             @default(4.5)
+    
+  // 💰 The Contract & PawaPay Target (Set by Admin / Managed by Vendor Settings)
+  food_commission_rate Float             @default(0.0) 
+  wallet_balance       Float             @default(0.0) 
+  momo_number          String?           // Target payout number
+  momo_provider        String?           // "MTN" or "ORANGE" for routing
+  momo_account_name    String?           // Registered SIM name verification
+    
+  menu_items           MenuItem[]
+  orders               Order[]
+  transactions         Transaction[]
+  payout_requests      PayoutRequest[]   // Tracks withdrawal history logs
+  promotions           Promotion[]       // 🚀 NEW: Link to any active promo banners
+}
+
+model RiderProfile {
+  id                       String        @id @default(uuid())
+  user_id                  String        @unique
+  user                     User          @relation(fields: [user_id], references: [id], onDelete: Cascade)
+    
+  // 🚦 Gatekeeper Workflow
+  account_status           AccountStatus @default(PENDING)
+  id_card_front_url        String?        
+  id_card_back_url         String?        
+  license_url              String?        
+  
+  // 🛵 Operations
+  status                   RiderStatus   @default(OFFLINE)
+  active_route_queue       String[]      @default([]) 
+  current_zone             String?
+    
+  // 📋 Verification
+  vehicle_type             String?        
+  plate_number             String?
+  phone                    String?        
+  
+  // 💰 The Contract & PawaPay Target (Set by Admin)
+  delivery_commission_rate Float         @default(0.0) 
+  wallet_balance           Float         @default(0.0) 
+  momo_number              String?        
+  momo_provider            String?       // "MTN" or "ORANGE"
+  momo_account_name        String?       // Registered SIM name verification
+    
+  orders                   Order[]
+  transactions             Transaction[]
+}
+
+model CustomerProfile {
+  id                    String    @id @default(uuid())
+  user_id               String    @unique
+  user                  User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  
+  // 💳 Saved Checkout Credentials
+  default_momo_number   String?
+  default_momo_provider String?   // "MTN" or "ORANGE"
+    
+  orders                Order[]
+  addresses             Address[]
+}
+
+// ==========================================
+// 4. CONFIG, MENU & PROMOS
+// ==========================================
+
+model Zone {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  is_active   Boolean  @default(true)
+  base_price  Float    @default(1000.0) 
+
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  restaurants RestaurantProfile[]
+}
+
+model MenuItem {
+  id             String            @id @default(uuid())
+  restaurant_id  String
+  restaurant     RestaurantProfile @relation(fields: [restaurant_id], references: [id])
+  
+  name           String
+  description    String?
+  image_url      String? 
+  category       String            @default("General") 
+  tags           String[]          @default([]) 
+  
+  // 🏷️ Pricing
+  price          Float
+  promo_price    Float?
+  is_popular     Boolean           @default(false)
+  is_available   Boolean           @default(true)
+  
+  order_items    OrderItem[]
+  created_at     DateTime          @default(now())
+  updated_at     DateTime          @updatedAt
+}
+
+// 🚀 NEW: Dynamic Home Screen Categories
+model Category {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  icon        String   @default("silverware-fork-knife") // MaterialCommunityIcon name
+  color       String   @default("#E0F2F1")               // Bubble background color
+  icon_color  String   @default("#00695C")               // Icon color
+  is_active   Boolean  @default(true)
+  sort_order  Int      @default(0)                       // Order on the home screen
+  
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
+
+// 🚀 NEW: Dynamic Promo Banners
+model Promotion {
+  id             String             @id @default(uuid())
+  title          String
+  subtitle       String?
+  color          String             @default("#00B14F") // Banner background color
+  image_url      String                                 // Floating image on the right
+  
+  restaurant_id  String?                                // Optional: Link to a specific vendor
+  restaurant     RestaurantProfile? @relation(fields: [restaurant_id], references: [id])
+  
+  is_active      Boolean            @default(true)
+  sort_order     Int                @default(0)
+  
+  created_at     DateTime           @default(now())
+  updated_at     DateTime           @updatedAt
+}
+
+// ==========================================
+// 5. ORDERS & TRANSACTIONS (The Financial Engine)
+// ==========================================
+
+model Order {
+  id                    String            @id @default(uuid())
+  ticket_number         Int               @default(autoincrement())
+  
+  // 🔗 Participants
+  customer_id           String?        
+  customer              CustomerProfile?  @relation(fields: [customer_id], references: [id])
+  
+  // 🆕 Guest Information
+  guest_name            String?        
+  guest_phone           String?        
+  guest_email           String?        
+
+  restaurant_id         String
+  restaurant            RestaurantProfile @relation(fields: [restaurant_id], references: [id])
+  
+  rider_id              String?
+  rider                 RiderProfile?     @relation(fields: [rider_id], references: [id])
+  
+  items                 OrderItem[]
+  
+  // 📦 State Machines
+  status                OrderStatus       @default(PENDING)
+  payment_status        PaymentStatus     @default(PENDING)
+  pawapay_reference     String?           @unique 
+  
+  // 📍 Logistics
+  delivery_address      String
+  customer_location     String?
+  
+  // 🚚 Rider Mission Verification
+  delivery_otp          String?           @unique 
+  delivery_instructions String?        
+  
+  // ⏱️ OPERATION FLEETPULSE: SLA Timers
+  accepted_at           DateTime?         // Triggers the 10-minute countdown
+  picked_up_at          DateTime?         // Stops the countdown
+  
+  // 🤝 OPERATION FLEETPULSE: Two-Button Digital Handshake
+  rider_confirmed_pickup        Boolean   @default(false)
+  restaurant_confirmed_handover Boolean   @default(false)
+
+  // 💰 Money Snapshot
+  total_amount          Float        
+  delivery_fee          Float        
+  
+  // 🧾 The Final Split Calculation (Computed Post-Payment Webhook)
+  restaurant_profit     Float?        
+  rider_profit          Float?        
+  platform_profit       Float?        
+  
+  created_at            DateTime          @default(now())
+  updated_at            DateTime          @updatedAt
+}
+
+model OrderItem {
+  id            String   @id @default(uuid())
+  order_id      String
+  order         Order    @relation(fields: [order_id], references: [id])
+  menu_item_id  String
+  menu_item     MenuItem @relation(fields: [menu_item_id], references: [id])
+    
+  quantity      Int
+  price_at_time Float
+}
+
+model Transaction {
+  id              String          @id @default(uuid())
+  amount          Float
+  type            TransactionType
+  description     String
+  
+  // Ownership
+  rider_id        String?
+  rider           RiderProfile?   @relation(fields: [rider_id], references: [id])
+  
+  restaurant_id   String?
+  restaurant      RestaurantProfile? @relation(fields: [restaurant_id], references: [id])
+  
+  is_system_money Boolean         @default(false) 
+  
+  created_at      DateTime        @default(now())
+}
+
+model PayoutRequest {
+  id            String              @id @default(uuid())
+  restaurant_id String
+  restaurant    RestaurantProfile   @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  
+  amount        Float
+  status        PayoutRequestStatus @default(PENDING)
+  
+  created_at    DateTime            @default(now())
+  processed_at  DateTime?
+}
+
+model Address {
+  id          String          @id @default(uuid())
+  customer_id String
+  customer    CustomerProfile @relation(fields: [customer_id], references: [id])
+  label       String
+  details     String
+}
+
+model PlatformSettings {
+  id               String   @id @default(uuid())
+  support_phone    String   @default("+237670000000")
+  support_whatsapp String   @default("237670000000")
+  updated_at       DateTime @updatedAt
+}
+
+// ==========================================
+// 6. 🔔 NOTIFICATION SYSTEM (NEW)
+// ==========================================
+
+model Notification {
+  id          String           @id @default(uuid())
+  user_id     String
+  user        User             @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  
+  title       String
+  body        String
+  type        NotificationType @default(SYSTEM_ALERT)
+  
+  // Navigation Helper (e.g., Order ID to open when clicked)
+  target_id   String?          
+  
+  is_read     Boolean          @default(false)
+  created_at  DateTime         @default(now())
+}

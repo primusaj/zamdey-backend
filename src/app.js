@@ -1,0 +1,102 @@
+const express = require('express');
+const dotenv = require('dotenv');
+const cors = require('cors');
+const http = require('http'); 
+const { Server } = require('socket.io'); 
+const path = require('path'); 
+
+// Import Routes
+const authRoutes = require('./routes/authRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const restaurantRoutes = require('./routes/restaurantRoutes');
+const riderRoutes = require('./routes/riderRoutes');
+const orderRoutes = require('./routes/ordersRoutes'); 
+const zoneRoutes = require('./routes/zoneRoutes');
+const menuRoutes = require('./routes/menuRoutes');
+const paymentRoutes = require('./routes/paymentRoutes'); 
+const notificationRoutes = require('./routes/notificationRoutes'); // 🔔 1. IMPORT THIS
+const contentRoutes = require('./routes/contentRoutes'); // 🖼️ IMPORT CONTENT ROUTES
+
+dotenv.config();
+
+const app = express();
+const server = http.createServer(app); 
+
+// Configure Socket.io with CORS for Next.js dashboards
+const io = new Server(server, {
+  cors: {
+    origin: "*", 
+    methods: ["GET", "POST"]
+  }
+});
+
+// Make 'io' globally accessible to all controllers
+app.set('socketio', io);
+
+// Middleware
+app.use(cors());
+
+// 🚨 BULLETPROOF FIX: Forces Express to look in the absolute root directory
+app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+
+// 🛡️ CRITICAL SECURITY BYPASS: WEBHOOKS
+app.use('/api/payments/pawapay/webhook', express.raw({ type: 'application/json' }));
+
+// GLOBAL PARSERS
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// --- MOUNT ROUTES ---
+app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/restaurant', restaurantRoutes);
+app.use('/api/rider', riderRoutes); 
+app.use('/api/orders', orderRoutes); 
+app.use('/api/zones', zoneRoutes);
+app.use('/api/menu', menuRoutes);
+app.use('/api/payments', paymentRoutes);
+app.use('/api/notifications', notificationRoutes); // 🔔 2. MOUNT THIS
+app.use('/api/content', contentRoutes); // 🖼️ MOUNT CONTENT ROUTES
+
+// ============================================================
+// 📡 SOCKET.IO INFRASTRUCTURE: OPERATION FLEETPULSE
+// ============================================================
+io.on('connection', (socket) => {
+  console.log(`⚡ Client Connected to Socket: ${socket.id}`);
+  
+  // 📍 1. Geographic Rider Fleet Broadcast Room
+  socket.on('join_zone_room', (zoneId) => {
+    if (!zoneId) return;
+    const roomName = `zone_${zoneId}`;
+    socket.join(roomName);
+    console.log(`🛵 Rider/Vendor ${socket.id} joined Broadcast Channel: ${roomName}`);
+  });
+
+  // 🔒 2. Private Targeted Profile Channel (For Direct Handshakes, Status Shifts, or Customer tracking)
+  socket.on('join_profile_room', ({ role, profileId }) => {
+    if (!role || !profileId) return;
+    const roomName = `${role.toLowerCase()}_${profileId}`;
+    socket.join(roomName);
+    console.log(`🔑 Secure Channel opened for ${role}: ${roomName} (Socket: ${socket.id})`);
+  });
+
+  // Legacy fallback room for vendors if still referenced inside older dashboard builds
+  socket.on('join_vendor_room', (restaurantId) => {
+      if (!restaurantId) return;
+      socket.join(restaurantId);
+      console.log(`Vendor legacy room assignment for ID: ${restaurantId}`);
+  });
+
+  socket.on('disconnect', () => {
+    console.log(`🔴 Client Disconnected from Gateway: ${socket.id}`);
+  });
+});
+
+// 🚀 START SERVER
+const PORT = process.env.PORT || 5000;
+
+server.listen(PORT, () => {
+  console.log(`✅ Server & WebSockets running on port ${PORT}`);
+});
+
+module.exports = { app, server };

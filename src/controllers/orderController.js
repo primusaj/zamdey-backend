@@ -1,0 +1,571 @@
+const { PrismaClient } = require('@prisma/client');
+const prisma = new PrismaClient();
+const { sendWhatsApp } = require('../services/whatsappService');
+const accountingService = require('../services/accountingService'); // 🚀 INJECTED ACCOUNTING SERVICE
+const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
+
+// 🚨 GLOBAL CONFIG: Platform cut on Rider Delivery Fees
+const RIDER_COMMISSION_RATE = 0.15; // 15%
+
+const calculateDeliveryFee = async (restaurantId, userZoneId) => {
+    const restaurant = await prisma.restaurantProfile.findUnique({
+        where: { id: restaurantId },
+        include: { zone: true }
+    });
+    const userZone = await prisma.zone.findUnique({ where: { id: userZoneId } });
+
+    if (!restaurant?.zone || !userZone) return 1000.0; 
+
+    if (restaurant.zone_id === userZone.id) {
+        return userZone.base_price;
+    } else {
+        return restaurant.zone.base_price + userZone.base_price;
+    }
+};
+
+// ==========================================
+// 1. CUSTOMER: CHECKOUT
+// ==========================================
+const getOrderPreview = async (req, res) => {
+    try {
+        const { restaurant_id, items, user_zone_id } = req.body;
+        if (!restaurant_id || !user_zone_id || !items) return res.status(400).json({ error: "Missing required fields" });
+
+        const deliveryFee = await calculateDeliveryFee(restaurant_id, user_zone_id);
+        let foodTotal = 0;
+        
+        items.forEach(item => {
+            foodTotal += parseFloat(item.price || item.price_at_time || 0) * parseInt(item.quantity || 1);
+        });
+
+        res.json({ 
+            success: true, 
+            delivery_fee: deliveryFee, 
+            food_total: foodTotal, 
+            total_amount: foodTotal + deliveryFee 
+        });
+    } catch (error) {
+        console.error("Preview Error:", error);
+        res.status(500).json({ error: "Failed to generate price preview" });
+    }
+};
+
+const createOrder = async (req, res) => {
+  try {
+    const { restaurant_id, items, delivery_address, customer_phone, customer_name, user_zone_id } = req.body;
+
+    if (!restaurant_id || !user_zone_id || !customer_phone) return res.status(400).json({ error: "Missing required fields" });
+
+    const deliveryFee = await calculateDeliveryFee(restaurant_id, user_zone_id);
+    let foodTotal = 0;
+    
+    const orderItemsData = items.map(item => {
+      foodTotal += item.price * item.quantity;
+      return { menu_item_id: item.menu_item_id || item.id, quantity: item.quantity, price_at_time: parseFloat(item.price) };
+    });
+
+    const totalAmount = foodTotal + deliveryFee;
+
+    // We still calculate an estimate here for the UI, but the FINAL math happens at delivery
+    const restProfile = await prisma.restaurantProfile.findUnique({ where: { id: restaurant_id } });
+    let rawVendorRate = restProfile?.food_commission_rate || 0.20;
+    const vendorCommissionRate = rawVendorRate >= 1 ? rawVendorRate / 100 : rawVendorRate;
+
+    const vendorShare = foodTotal * (1 - vendorCommissionRate);
+    const platformFoodShare = foodTotal * vendorCommissionRate;
+    const riderShare = deliveryFee * (1 - RIDER_COMMISSION_RATE);
+    const platformDeliveryShare = deliveryFee * RIDER_COMMISSION_RATE;
+    const totalPlatformShare = platformFoodShare + platformDeliveryShare;
+
+    let customerId = null;
+    if (req.user) {
+        const profile = await prisma.customerProfile.findUnique({ where: { user_id: req.user.id || req.user.userId } });
+        if (profile) customerId = profile.id;
+    }
+
+    const newOrder = await prisma.order.create({
+      data: {
+        customer_id: customerId, 
+        restaurant_id, 
+        guest_phone: customer_phone, 
+        guest_name: customer_name || "Guest",
+        total_amount: totalAmount, 
+        delivery_address: delivery_address || "Pickup",
+        status: 'PENDING', 
+        payment_status: 'PENDING', 
+        delivery_fee: deliveryFee,
+        restaurant_profit: vendorShare, 
+        platform_profit: totalPlatformShare, 
+        rider_profit: riderShare, 
+        delivery_otp: Math.floor(1000 + Math.random() * 9000).toString(),
+        items: { create: orderItemsData }
+      }
+    });
+
+    // 🔔 NOTIFICATION: Alert the Vendor of a new order
+    if (restProfile) {
+        await notificationService.sendNotification({
+            userId: restProfile.user_id,
+            title: "New Order! 🛒",
+            body: `Order #${newOrder.ticket_number} requires your confirmation.`,
+            type: "ORDER_UPDATE",
+            targetId: newOrder.id,
+            io: req.app.get('socketio')
+        });
+    }
+
+    res.status(201).json({ success: true, orderId: newOrder.id, fee: deliveryFee });
+
+  } catch (error) {
+    console.error("Order Creation Error:", error);
+    res.status(500).json({ error: "Order creation failed" });
+  }
+};
+
+// ==========================================
+// 2. TRACKING & HISTORY
+// ==========================================
+const getMyOrderHistory = async (req, res) => {
+    try {
+        const userId = req.user.id || req.user.userId;
+        const customer = await prisma.customerProfile.findUnique({ where: { user_id: userId } });
+
+        if (!customer) return res.status(404).json({ success: false, message: "Customer profile not found" });
+
+        const history = await prisma.order.findMany({
+            where: { customer_id: customer.id },
+            include: { 
+                restaurant: { select: { restaurant_name: true, address: true } }, 
+                items: { include: { menu_item: { select: { name: true, image_url: true } } } },
+                rider: { include: { user: { select: { full_name: true, phone: true } } } }
+            },
+            orderBy: { created_at: 'desc' }
+        });
+
+        res.json({ success: true, history });
+    } catch (error) {
+        console.error("History Error:", error);
+        res.status(500).json({ error: "Failed to fetch order history" });
+    }
+};
+
+const assignUserToOrder = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { user_id } = req.body;
+
+        const customer = await prisma.customerProfile.findUnique({ where: { user_id: user_id } });
+        if (!customer) return res.status(404).json({ error: "Customer not found" });
+
+        const updated = await prisma.order.update({
+            where: { id },
+            data: { customer_id: customer.id }
+        });
+
+        res.json({ success: true, order: updated });
+    } catch (error) {
+        console.error("Assign User Error:", error);
+        res.status(500).json({ error: "Failed to link order to user" });
+    }
+};
+
+const trackOrder = async (req, res) => {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { id: req.params.id },
+      include: {
+        restaurant: { select: { restaurant_name: true, phone: true, address: true } },
+        rider: { include: { user: { select: { full_name: true, phone: true } } } },
+        items: { include: { menu_item: true } }
+      }
+    });
+
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+
+    let currentStep = 1; let statusLabel = "Order Placed"; let showRider = false;
+
+    switch (order.status) {
+        case 'PENDING': currentStep = 1; statusLabel = "Waiting for Confirmation"; break;
+        case 'CONFIRMED': case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
+        case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
+        case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
+        case 'PICKED_UP': case 'ON_THE_WAY': currentStep = 5; statusLabel = "Rider is on the way to you!"; showRider = true; break;
+        case 'DELIVERED': currentStep = 6; statusLabel = "Delivered. Enjoy your meal!"; showRider = true; break;
+        case 'CANCELLED': currentStep = 0; statusLabel = "Order Cancelled & Refunded"; break;
+        default: currentStep = 0; statusLabel = "Order Cancelled";
+    }
+
+    res.json({
+        success: true,
+        order: {
+            id: order.id, ticket: order.ticket_number, status: order.status, total: order.total_amount, delivery_fee: order.delivery_fee,
+            date: new Date(order.created_at).toLocaleString(), currentStep, statusLabel, delivery_address: order.delivery_address, restaurant_location: order.restaurant.address, delivery_otp: order.delivery_otp, 
+            rider: (showRider && order.rider) ? { name: order.rider.user.full_name, phone: order.rider.user.phone, plate: order.rider.plate_number || "Motorbike", whatsapp: `https://wa.me/${order.rider.user.phone?.replace(/\D/g, '')}` } : null,
+            restaurant: { name: order.restaurant.restaurant_name, phone: order.restaurant.phone },
+            items: order.items.map(i => `${i.quantity}x ${i.menu_item.name}`)
+        }
+    });
+  } catch (error) { res.status(500).json({ message: "Server Error" }); }
+};
+
+// ==========================================
+// 3. UNIFIED FEED
+// ==========================================
+const getOrders = async (req, res) => {
+  try {
+    const { restaurant, status, rider, restaurantId } = req.query;
+    let whereClause = {};
+
+    if (restaurantId) {
+        whereClause.restaurant_id = restaurantId;
+    } else if (restaurant) {
+      const restProfile = await prisma.restaurantProfile.findFirst({ where: { restaurant_name: restaurant } });
+      if (restProfile) whereClause.restaurant_id = restProfile.id;
+    }
+
+    if (status) {
+      whereClause.status = status === 'active' ? { in: ['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'] } : status;
+    }
+
+    if (rider) {
+      const riderProfile = await prisma.riderProfile.findFirst({ where: { user: { full_name: rider } } });
+      if (riderProfile) whereClause.rider_id = riderProfile.id;
+    }
+
+    const orders = await prisma.order.findMany({
+      where: whereClause,
+      include: { items: { include: { menu_item: true } }, restaurant: { select: { restaurant_name: true } }, customer: { include: { user: { select: { full_name: true, phone: true } } } } },
+      orderBy: { created_at: 'desc' }
+    });
+
+    res.json(orders.map(o => ({
+      ...o, restaurant: o.restaurant?.restaurant_name || "Unknown Store", customer_name: o.customer?.user?.full_name || o.guest_name || "Guest", customer_phone: o.customer?.user?.phone || o.guest_phone || "N/A"
+    })));
+  } catch (error) { res.status(500).json({ error: "Failed to fetch orders" }); }
+};
+
+// ==========================================
+// 4. STATUS UPDATE (INC. TRIGGERING FLEET BROADCAST)
+// ==========================================
+const updateStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (status === 'DELIVERED') return res.status(403).json({ error: "Use /verify-delivery endpoint" });
+
+    if (status === 'CANCELLED') {
+        const order = await prisma.order.findUnique({ where: { id }, include: { customer: true } });
+        if (!order) return res.status(404).json({ error: "Order not found" });
+
+        await prisma.order.update({
+            where: { id },
+            data: { status: 'CANCELLED' }
+        });
+
+        // 🔔 NOTIFICATION: Alert Customer of Cancellation
+        if (order.customer) {
+            await notificationService.sendNotification({
+                userId: order.customer.user_id,
+                title: "Order Cancelled ❌",
+                body: "Your order has been cancelled.",
+                type: "ORDER_UPDATE",
+                targetId: order.id,
+                io: req.app.get('socketio')
+            });
+        }
+        return res.json({ success: true, status: 'CANCELLED', message: "Order rejected." });
+    }
+
+    // UPDATE DATABASE
+    const updated = await prisma.order.update({ 
+        where: { id }, 
+        data: { status },
+        include: { restaurant: true, customer: true }
+    });
+
+    // 🔔 NOTIFICATION: Alert Customer of general status updates (e.g. Preparing)
+    if (updated.customer) {
+        let msg = `Your order is now ${status.replace(/_/g, ' ')}.`;
+        if (status === 'CONFIRMED') msg = `The kitchen has accepted your order!`;
+        if (status === 'PREPARING') msg = `The kitchen is preparing your food now.`;
+
+        // Only send if it's a customer-facing status
+        if (['CONFIRMED', 'PREPARING'].includes(status)) {
+            await notificationService.sendNotification({
+                userId: updated.customer.user_id,
+                title: "Order Update",
+                body: msg,
+                type: "ORDER_UPDATE",
+                targetId: updated.id,
+                io: req.app.get('socketio')
+            });
+        }
+    }
+
+    // 🚀 OPERATION FLEETPULSE: THE BROADCAST TRIGGER
+    if (status === 'READY_FOR_PICKUP') {
+        const io = req.app.get('socketio');
+        const zoneRoom = `zone_${updated.restaurant.zone_id}`;
+        
+        // Broadcast to all riders in this zone!
+        io.to(zoneRoom).emit('order_broadcast', {
+            id: updated.id,
+            ticket_number: updated.ticket_number,
+            restaurant_name: updated.restaurant.restaurant_name,
+            restaurant_address: updated.restaurant.address,
+            delivery_address: updated.delivery_address,
+            delivery_fee: updated.delivery_fee,
+            total_amount: updated.total_amount
+        });
+    }
+
+    res.json({ success: true, status: updated.status });
+  } catch (error) { 
+    console.error("Status Update Error:", error);
+    res.status(500).json({ error: "Failed to update status" }); 
+  }
+};
+
+// ==========================================
+// 5. OPERATION FLEETPULSE: ATOMIC RIDER CLAIM
+// ==========================================
+const acceptOrderBroadcast = async (req, res) => {
+    const { id: orderId } = req.params;
+    const userId = req.user.id || req.user.userId;
+
+    try {
+        const updatedOrder = await prisma.$transaction(async (tx) => {
+            const order = await tx.order.findUnique({
+                where: { id: orderId },
+                include: { restaurant: true, customer: true }
+            });
+
+            if (!order) throw new Error('ORDER_NOT_FOUND');
+            if (order.status !== 'READY_FOR_PICKUP') throw new Error('ORDER_ALREADY_CLAIMED');
+
+            const rider = await tx.riderProfile.findUnique({ where: { user_id: userId }, include: { user: true } });
+            if (!rider) throw new Error('NOT_A_RIDER');
+            if (rider.status === 'ON_DELIVERY') throw new Error('RIDER_ALREADY_BUSY');
+
+            // Lock order and set SLA Timer
+            const finalizedOrder = await tx.order.update({
+                where: { id: orderId },
+                data: {
+                    rider_id: rider.id,
+                    status: 'ACCEPTED',
+                    accepted_at: new Date(), 
+                },
+                include: { customer: true }
+            });
+
+            // Lock Rider profile
+            await tx.riderProfile.update({
+                where: { id: rider.id },
+                data: { status: 'ON_DELIVERY' }
+            });
+
+            return { finalizedOrder, rider, zone_id: order.restaurant.zone_id };
+        });
+
+        const io = req.app.get('socketio');
+        
+        // Remove from everyone's radar
+        io.to(`zone_${updatedOrder.zone_id}`).emit('broadcast_removed', { orderId });
+        
+        // 🔔 NOTIFICATION: Tell the Customer a Rider has claimed it
+        if (updatedOrder.finalizedOrder.customer) {
+            await notificationService.sendNotification({
+                userId: updatedOrder.finalizedOrder.customer.user_id,
+                title: "Rider Assigned 🛵",
+                body: `${updatedOrder.rider.user.full_name} is heading to the kitchen to pick up your order!`,
+                type: "ORDER_UPDATE",
+                targetId: updatedOrder.finalizedOrder.id,
+                io: io
+            });
+        }
+
+        res.json({ success: true, message: "Order successfully claimed" });
+    } catch (error) {
+        console.error("Accept Broadcast Error:", error);
+        res.status(400).json({ error: error.message || "Failed to claim order" });
+    }
+};
+
+// ==========================================
+// 6. OPERATION FLEETPULSE: THE HANDSHAKE
+// ==========================================
+const processPickupHandshake = async (req, res) => {
+    const { id: orderId } = req.params;
+    const userId = req.user.id || req.user.userId;
+
+    try {
+        const order = await prisma.order.findUnique({
+            where: { id: orderId },
+            include: { rider: true, restaurant: true, customer: true }
+        });
+
+        if (!order) return res.status(404).json({ error: "Order not found" });
+
+        let updateData = {};
+        const isRider = order.rider && order.rider.user_id === userId;
+        const isVendor = order.restaurant && order.restaurant.user_id === userId;
+
+        if (isRider) {
+            updateData.rider_confirmed_pickup = true;
+        } else if (isVendor) {
+            updateData.restaurant_confirmed_handover = true;
+        } else {
+            return res.status(403).json({ error: "Unauthorized handshake participant" });
+        }
+
+        // If this action completes the handshake, update status to ON_THE_WAY
+        if ((isRider && order.restaurant_confirmed_handover) || (isVendor && order.rider_confirmed_pickup) || (isRider && !isVendor)) { 
+            // NOTE: In some simplified flows, we let the Rider's single tap push it to ON_THE_WAY.
+            // Adjust condition depending on strictness. Here we push it forward on Rider tap.
+            updateData.status = 'ON_THE_WAY';
+            updateData.picked_up_at = new Date();
+        } else {
+            updateData.status = 'PICKED_UP'; // Half-handshake state
+        }
+
+        const updatedOrder = await prisma.order.update({
+            where: { id: orderId },
+            data: updateData,
+            include: { customer: true }
+        });
+
+        const io = req.app.get('socketio');
+        io.to(`zone_${order.restaurant.zone_id}`).emit('handshake_complete', { orderId });
+
+        // 🔔 NOTIFICATION: Tell Customer food is on the way!
+        if (updatedOrder.status === 'ON_THE_WAY' && updatedOrder.customer) {
+            await notificationService.sendNotification({
+                userId: updatedOrder.customer.user_id,
+                title: "Food is on the way! 🚀",
+                body: `The rider has picked up your food. Have your PIN (${updatedOrder.delivery_otp}) ready!`,
+                type: "ORDER_UPDATE",
+                targetId: updatedOrder.id,
+                io: io
+            });
+        }
+
+        res.json({ success: true, status: updatedOrder.status });
+    } catch (error) {
+        console.error("Handshake Error:", error);
+        res.status(500).json({ error: "Handshake failed" });
+    }
+};
+
+// ==========================================
+// 7. ESCROW RELEASE (Verify Delivery)
+// ==========================================
+const verifyDelivery = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { otp } = req.body;
+
+        const order = await prisma.order.findUnique({
+            where: { id },
+            include: { customer: true }
+        });
+
+        if (!order) return res.status(404).json({ error: "Order not found" });
+        if (order.status === 'DELIVERED') return res.status(400).json({ error: "Already delivered" });
+        if (order.delivery_otp !== otp) return res.status(400).json({ error: "Invalid Delivery PIN" });
+
+        // 1. Release Rider Lock
+        if (order.rider_id) {
+            await prisma.riderProfile.update({
+                where: { id: order.rider_id },
+                data: { status: 'AVAILABLE' }
+            });
+        }
+
+        // 2. 💸 CALL THE INJECTED ACCOUNTING SERVICE TO SPLIT THE MONEY
+        const accountingResult = await accountingService.finalizeOrderFinancials(id);
+        
+        if (!accountingResult.success) {
+            throw new Error(`Accounting failure: ${accountingResult.error}`);
+        }
+
+        // 🔔 NOTIFICATION: Tell Customer the delivery is complete
+        if (order.customer) {
+            await notificationService.sendNotification({
+                userId: order.customer.user_id,
+                title: "Order Delivered! ✅",
+                body: "Enjoy your meal! Thank you for using Zamdey.",
+                type: "ORDER_UPDATE",
+                targetId: order.id,
+                io: req.app.get('socketio')
+            });
+        }
+
+        res.json({ success: true, message: "Delivery verified and financials settled." });
+    } catch (error) {
+        console.error("Verification Error:", error);
+        res.status(500).json({ error: "Failed to verify delivery" });
+    }
+};
+
+// ==========================================
+// 8. ADMIN EMERGENCY: UNASSIGN RIDER
+// ==========================================
+const adminForceUnassignRider = async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        const order = await prisma.order.findUnique({ 
+            where: { id },
+            include: { restaurant: true }
+        });
+
+        if (!order) return res.status(404).json({ error: "Order not found" });
+
+        // 1. Release Rider Lock
+        if (order.rider_id) {
+            await prisma.riderProfile.update({
+                where: { id: order.rider_id },
+                data: { status: 'AVAILABLE' }
+            });
+        }
+
+        // 2. Reset Order back to Radar
+        const updatedOrder = await prisma.order.update({
+            where: { id },
+            data: { 
+                status: 'READY_FOR_PICKUP', 
+                rider_id: null, 
+                accepted_at: null,
+                rider_confirmed_pickup: false,
+                restaurant_confirmed_handover: false
+            }
+        });
+
+        // 3. Re-Broadcast to Zone
+        const io = req.app.get('socketio');
+        if (io && order.restaurant) {
+            const zoneRoom = `zone_${order.restaurant.zone_id}`;
+            io.to(zoneRoom).emit('order_broadcast', updatedOrder);
+        }
+
+        res.json({ success: true, message: "Rider unassigned and order rebroadcasted.", order: updatedOrder });
+    } catch (error) {
+        console.error("Force Unassign Error:", error);
+        res.status(500).json({ error: "Failed to unassign rider" });
+    }
+};
+
+module.exports = { 
+    getOrderPreview, 
+    createOrder, 
+    trackOrder, 
+    getMyOrderHistory, 
+    assignUserToOrder, 
+    getOrders, 
+    updateStatus, 
+    acceptOrderBroadcast, 
+    processPickupHandshake, 
+    verifyDelivery, 
+    adminForceUnassignRider 
+};
