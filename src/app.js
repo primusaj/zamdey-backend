@@ -30,11 +30,29 @@ const io = new Server(server, {
   }
 });
 
+const allowedOrigins = [
+  'https://zamdey.com',
+  'https://www.zamdey.com',
+  'https://your-rbac-dashboard.vercel.app', // replace with your actual Vercel URL
+  'http://localhost:3000'
+];
+
 // Make 'io' globally accessible to all controllers
 app.set('socketio', io);
 
 // Middleware
-app.use(cors());
+app.use(cors({
+  origin: function (origin, callback) {
+    // Allow requests with no origin (like mobile apps, curl, or Postman)
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true
+}));
+
 
 // 🚨 BULLETPROOF FIX: Forces Express to look in the absolute root directory
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
