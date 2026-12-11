@@ -33,9 +33,10 @@ router.get('/customers', adminController.getAllCustomers);
 router.post('/approvals/approve', adminController.approveUser);
 router.post('/approvals/suspend', adminController.suspendUser);
 
-// Commission Updates
+// Commission & Zone Updates
 router.patch('/restaurants/:id/commission', adminController.updateRestaurantCommission);
 router.patch('/riders/:id/commission', adminController.updateRiderCommission);
+router.patch('/riders/:id/zone', adminController.updateRiderZone);
 
 // Deletions
 router.delete('/riders/:id', adminController.deleteRider);

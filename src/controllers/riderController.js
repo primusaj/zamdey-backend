@@ -37,19 +37,21 @@ exports.getRiderOrders = async (req, res) => {
     const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
     if (!profile) return res.status(404).json({ message: "Rider profile not found" });
 
-    // 🚀 ARRAY 1: Active Missions (Orders this specific rider has CLAIMED)
+    // 🚀 ARRAY 1: Active Missions (Orders this specific rider has CLAIMED or was ASSIGNED by Admin)
     const activeMissions = await prisma.order.findMany({
       where: { 
         rider_id: profile.id,
-        status: { in: ['ACCEPTED', 'PICKED_UP', 'ON_THE_WAY'] } 
+        status: { in: ['RIDER_ASSIGNED', 'ACCEPTED', 'PICKED_UP', 'ON_THE_WAY'] } 
       },
       include: {
-        restaurant: { select: { restaurant_name: true, phone: true, address: true } },
+        restaurant: { select: { restaurant_name: true, phone: true, address: true, zone_id: true, zone: { select: { name: true } } } },
         customer: { include: { user: { select: { full_name: true, phone: true } } } },
-        items: { include: { menu_item: true } } // 🚨 Added to fetch food items for frontend
+        items: { include: { menu_item: true } }
       },
       orderBy: { created_at: 'desc' }
     });
+
+    const normalizedZone = (profile.current_zone || '').trim();
 
     // ==========================================
     // 🕵️ RADAR DIAGNOSTIC LOGGING
@@ -58,32 +60,30 @@ exports.getRiderOrders = async (req, res) => {
     console.log(`Rider ID: ${profile.id}`);
     console.log(`Rider Name: ${profile.user?.full_name || 'Unknown'}`);
     console.log(`Rider Status: '${profile.status}' (Must be 'AVAILABLE' to see broadcasts)`);
-    console.log(`Rider Zone: '${profile.current_zone}'`);
+    console.log(`Rider Zone: '${normalizedZone}'`);
 
     // 🚀 ARRAY 2: Radar Broadcasts (Orders waiting for ANY rider in this zone)
     let broadcasts = [];
     
-    // 🔒 STRICT ZONE LOCK: Rider MUST be AVAILABLE and MUST have a current_zone assigned
-    if (profile.status === 'AVAILABLE' && profile.current_zone) {
+    // 🔒 STRICT ZONE LOCK: Rider MUST be AVAILABLE and MUST have a valid current_zone assigned
+    if (profile.status === 'AVAILABLE' && normalizedZone && normalizedZone.toLowerCase() !== 'unassigned') {
         broadcasts = await prisma.order.findMany({
             where: {
                 status: 'READY_FOR_PICKUP',
-                // 🚨 THE FIX: A smart OR query that checks both the Zone UUID and the Zone Name text
                 OR: [
-                    { restaurant: { zone_id: profile.current_zone } },
-                    { restaurant: { zone: { name: profile.current_zone } } }
+                    { restaurant: { zone_id: normalizedZone } },
+                    { restaurant: { zone: { name: { equals: normalizedZone, mode: 'insensitive' } } } }
                 ]
             },
             include: {
-                restaurant: { select: { restaurant_name: true, address: true, zone_id: true } },
-                items: { include: { menu_item: true } } // 🚨 Added to fetch food items for frontend
+                restaurant: { select: { restaurant_name: true, address: true, zone_id: true, zone: { select: { name: true } } } },
+                items: { include: { menu_item: true } }
             },
-            orderBy: { created_at: 'asc' } // Oldest broadcasts first
+            orderBy: { created_at: 'asc' }
         });
 
-        console.log(`✅ Radar Active: Found ${broadcasts.length} broadcasts for zone '${profile.current_zone}'`);
+        console.log(`✅ Radar Active: Found ${broadcasts.length} broadcasts for zone '${normalizedZone}'`);
 
-        // If 0 broadcasts found, check what's actually in the database to expose any remaining mismatch!
         if (broadcasts.length === 0) {
             const allWaiting = await prisma.order.findMany({
                 where: { status: 'READY_FOR_PICKUP' },
@@ -102,9 +102,9 @@ exports.getRiderOrders = async (req, res) => {
     // ==========================================
 
     const formatOrder = (order, isBroadcast = false) => {
-      const isActive = ['ACCEPTED', 'PICKED_UP', 'ON_THE_WAY'].includes(order.status);
+      const isActive = ['RIDER_ASSIGNED', 'ACCEPTED', 'PICKED_UP', 'ON_THE_WAY'].includes(order.status);
       return {
-        ...order, // 🚨 Pass through ALL fields (items, created_at) to prevent silent frontend crashes
+        ...order,
         id: order.id,
         ticket_number: order.ticket_number, 
         status: order.status,
@@ -115,11 +115,11 @@ exports.getRiderOrders = async (req, res) => {
         total_amount: order.total_amount, 
 
         // 📍 PICKUP
-        restaurant_name: order.restaurant.restaurant_name,
-        restaurant_address: order.restaurant.address,
-        restaurant_phone: isBroadcast ? "🔒 Accept to View" : order.restaurant.phone,
+        restaurant_name: order.restaurant?.restaurant_name,
+        restaurant_address: order.restaurant?.address,
+        restaurant_phone: isBroadcast ? "🔒 Accept to View" : order.restaurant?.phone,
 
-        // 👤 CUSTOMER (Hidden until Accepted)
+        // 👤 CUSTOMER (Hidden until Accepted/Assigned)
         customer_name: isActive ? (order.customer?.user?.full_name || order.guest_name) : "🔒 Accept to View",
         customer_phone: isActive ? (order.customer?.user?.phone || order.guest_phone) : "🔒 Locked",
         guest_name: isActive ? (order.guest_name) : "🔒", 
@@ -179,34 +179,69 @@ exports.toggleStatus = async (req, res) => {
 // ==========================================
 exports.rejectOrder = async (req, res) => {
   try {
+    const userId = req.user.id || req.user.userId;
     const { order_id } = req.body;
-    
-    // We execute an atomic transaction to ensure the rider status goes back to available
-    const [updatedOrder, updatedRider] = await prisma.$transaction(async (tx) => {
-        const order = await tx.order.findUnique({ where: { id: order_id }});
-        if (!order || !order.rider_id) throw new Error("Order not found or not assigned.");
 
-        const resetOrder = await tx.order.update({
-            where: { id: order_id },
-            data: { 
-                status: 'READY_FOR_PICKUP', 
-                rider_id: null,
-                accepted_at: null,
-                rider_confirmed_pickup: false,
-                restaurant_confirmed_handover: false
-            } 
-        });
+    if (!order_id) {
+      return res.status(400).json({ message: "order_id is required" });
+    }
 
-        await tx.riderProfile.update({
-            where: { id: order.rider_id },
-            data: { status: 'AVAILABLE' }
-        });
+    const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) {
+      return res.status(404).json({ message: "Rider profile not found" });
+    }
 
-        return [resetOrder, null];
+    // Execute an atomic transaction verifying ownership before resetting the order
+    const resetOrder = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.findUnique({ where: { id: order_id } });
+      if (!order) {
+        throw new Error('ORDER_NOT_FOUND');
+      }
+      if (!order.rider_id || order.rider_id !== profile.id) {
+        throw new Error('UNAUTHORIZED_ORDER');
+      }
+
+      const updatedOrder = await tx.order.update({
+        where: { id: order_id },
+        data: {
+          status: 'READY_FOR_PICKUP',
+          rider_id: null,
+          accepted_at: null,
+          rider_confirmed_pickup: false,
+          restaurant_confirmed_handover: false
+        },
+        include: {
+          restaurant: { include: { zone: true } },
+          items: { include: { menu_item: true } }
+        }
+      });
+
+      await tx.riderProfile.update({
+        where: { id: profile.id },
+        data: { status: 'AVAILABLE' }
+      });
+
+      return updatedOrder;
     });
 
-    res.json({ success: true, message: "Mission Rejected and re-broadcasted." });
+    const io = req.app.get('socketio');
+    if (io) {
+      io.to(`rider_${profile.user_id}`).emit('order_revoked', { orderId: resetOrder.id });
+      io.to(`rider_${profile.id}`).emit('order_revoked', { orderId: resetOrder.id });
+      if (resetOrder.restaurant?.zone_id) {
+        io.to(`zone_${resetOrder.restaurant.zone_id}`).emit('order_broadcast', resetOrder);
+      }
+      io.emit('order_broadcast_global', resetOrder);
+    }
+
+    res.json({ success: true, message: "Mission Rejected and re-broadcasted.", order: resetOrder });
   } catch (error) {
+    if (error.message === 'ORDER_NOT_FOUND') {
+      return res.status(404).json({ message: "Order not found." });
+    }
+    if (error.message === 'UNAUTHORIZED_ORDER') {
+      return res.status(403).json({ message: "You are not assigned to this order." });
+    }
     console.error("Reject Mission Error:", error);
     res.status(500).json({ message: "Reject failed" });
   }

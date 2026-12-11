@@ -30,6 +30,7 @@ enum OrderStatus {
   CONFIRMED           // Restaurant accepted
   PREPARING           // Kitchen cooking
   READY_FOR_PICKUP    // 🚀 THE TRIGGER: Food Ready (Broadcasts to entire Zone Fleet)
+  RIDER_ASSIGNED      // 📌 Admin manually assigned a rider
   ACCEPTED            // 🔒 THE LOCK: A specific Rider claimed it
   REJECTED_BY_RIDER   // Rider declined or Admin forcefully unassigned them
   PICKED_UP           // 🤝 THE HANDSHAKE: Both parties confirmed handover

@@ -238,12 +238,13 @@ exports.getPendingApprovals = async (req, res) => {
           owner: r.user.full_name, 
           email: r.user.email, 
           phone: r.phone || r.user.phone, 
-          address: r.address, 
-          id_card_front_url: r.id_card_front_url, // 🚨 FIXED
-          id_card_back_url: r.id_card_back_url,   // 🚨 FIXED
-          momo_number: r.momo_number,             // 🚨 ADDED
-          momo_provider: r.momo_provider,         // 🚨 ADDED
-          momo_account_name: r.momo_account_name  // 🚨 ADDED
+          address: r.address,
+          zone_id: r.zone_id,
+          id_card_front_url: r.id_card_front_url,
+          id_card_back_url: r.id_card_back_url,
+          momo_number: r.momo_number,
+          momo_provider: r.momo_provider,
+          momo_account_name: r.momo_account_name
       })), 
       riders: riders.map(r => ({ 
           id: r.id, 
@@ -251,13 +252,14 @@ exports.getPendingApprovals = async (req, res) => {
           name: r.user.full_name, 
           email: r.user.email, 
           phone: r.phone || r.user.phone, 
-          vehicle: r.vehicle_type, 
-          id_card_front_url: r.id_card_front_url, // 🚨 FIXED
-          id_card_back_url: r.id_card_back_url,   // 🚨 FIXED
-          license_url: r.license_url,             // 🚨 FIXED
-          momo_number: r.momo_number,             // 🚨 ADDED
-          momo_provider: r.momo_provider,         // 🚨 ADDED
-          momo_account_name: r.momo_account_name  // 🚨 ADDED
+          vehicle: r.vehicle_type,
+          current_zone: r.current_zone,
+          id_card_front_url: r.id_card_front_url,
+          id_card_back_url: r.id_card_back_url,
+          license_url: r.license_url,
+          momo_number: r.momo_number,
+          momo_provider: r.momo_provider,
+          momo_account_name: r.momo_account_name
       })) 
     });
   } catch (error) { res.status(500).json({ message: "Server Error" }); }
@@ -489,9 +491,50 @@ exports.updateRiderCommission = async (req, res) => {
   } catch (error) { res.status(500).json({ message: "Failed to update commission" }); }
 };
 
+exports.updateRiderZone = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { current_zone, zone_id } = req.body;
+
+    let rider = await prisma.riderProfile.findUnique({ where: { id } });
+    if (!rider) {
+      rider = await prisma.riderProfile.findUnique({ where: { user_id: id } });
+    }
+    if (!rider) return res.status(404).json({ message: "Rider not found" });
+
+    let resolvedZone = null;
+    if (zone_id && String(zone_id).trim()) {
+      const zone = await prisma.zone.findUnique({ where: { id: String(zone_id).trim() } });
+      if (!zone && !current_zone) {
+        return res.status(404).json({ message: "Zone not found" });
+      }
+      resolvedZone = zone ? zone.name : String(current_zone).trim();
+    } else if (current_zone !== undefined) {
+      resolvedZone = String(current_zone).trim() || "Unassigned";
+    } else {
+      return res.status(400).json({ message: "current_zone or zone_id is required" });
+    }
+
+    const updated = await prisma.riderProfile.update({
+      where: { id: rider.id },
+      data: { current_zone: resolvedZone }
+    });
+
+    res.json({
+      success: true,
+      message: "Rider zone updated",
+      current_zone: updated.current_zone,
+      rider: updated
+    });
+  } catch (error) {
+    console.error("Update Rider Zone Error:", error);
+    res.status(500).json({ message: "Failed to update rider zone" });
+  }
+};
+
 exports.approveUser = async (req, res) => {
   try {
-    const { profile_id, type, commission_rate, zone_id } = req.body; 
+    const { profile_id, type, commission_rate, zone_id, current_zone } = req.body; 
     const parsedRate = commission_rate !== undefined && commission_rate !== null && commission_rate !== ''
       ? parseFloat(commission_rate)
       : 15.0;
@@ -499,10 +542,34 @@ exports.approveUser = async (req, res) => {
     let userId = null;
 
     if (type === 'RIDER') {
-        const profile = await prisma.riderProfile.update({ where: { id: profile_id }, data: { account_status: 'ACTIVE', delivery_commission_rate: rate, status: 'AVAILABLE' } });
+        let resolvedZone = null;
+        if (current_zone && String(current_zone).trim()) {
+            resolvedZone = String(current_zone).trim();
+        } else if (zone_id && String(zone_id).trim()) {
+            const zone = await prisma.zone.findUnique({ where: { id: String(zone_id).trim() } });
+            resolvedZone = zone ? zone.name : String(zone_id).trim();
+        }
+
+        const profile = await prisma.riderProfile.update({
+            where: { id: profile_id },
+            data: {
+                account_status: 'ACTIVE',
+                delivery_commission_rate: rate,
+                status: 'AVAILABLE',
+                ...(resolvedZone && { current_zone: resolvedZone })
+            }
+        });
         userId = profile.user_id;
     } else if (type === 'RESTAURANT') {
-        const profile = await prisma.restaurantProfile.update({ where: { id: profile_id }, data: { account_status: 'ACTIVE', food_commission_rate: rate, is_open: true, ...(zone_id && { zone: { connect: { id: zone_id } } }) } });
+        const profile = await prisma.restaurantProfile.update({
+            where: { id: profile_id },
+            data: {
+                account_status: 'ACTIVE',
+                food_commission_rate: rate,
+                is_open: true,
+                ...(zone_id && { zone: { connect: { id: zone_id } } })
+            }
+        });
         userId = profile.user_id;
     }
 
@@ -518,7 +585,10 @@ exports.approveUser = async (req, res) => {
     }
 
     res.json({ success: true, message: "Approved & Activated" });
-  } catch (error) { res.status(500).json({ message: "Approval failed" }); }
+  } catch (error) {
+    console.error("Approval Error:", error);
+    res.status(500).json({ message: "Approval failed" });
+  }
 };
 
 exports.suspendUser = async (req, res) => {
@@ -550,22 +620,73 @@ exports.suspendUser = async (req, res) => {
 
 exports.deleteRider = async (req, res) => {
     try {
-        const { id } = req.params; 
+        const { id } = req.params;
         const profile = await prisma.riderProfile.findUnique({ where: { id } });
-        if(!profile) return res.status(404).json({ message: "Not found" });
-        await prisma.user.delete({ where: { id: profile.user_id } });
-        res.json({ message: "Deleted successfully" });
-    } catch (error) { res.status(500).json({ message: "Delete failed" }); }
+        if (!profile) return res.status(404).json({ message: "Rider not found" });
+
+        await prisma.$transaction(async (tx) => {
+            await tx.order.updateMany({
+                where: {
+                    rider_id: profile.id,
+                    status: { in: ['RIDER_ASSIGNED', 'ACCEPTED', 'PICKED_UP', 'ON_THE_WAY'] }
+                },
+                data: {
+                    status: 'READY_FOR_PICKUP',
+                    rider_id: null,
+                    accepted_at: null,
+                    rider_confirmed_pickup: false,
+                    restaurant_confirmed_handover: false
+                }
+            });
+
+            await tx.order.updateMany({
+                where: { rider_id: profile.id },
+                data: { rider_id: null }
+            });
+
+            await tx.transaction.updateMany({
+                where: { rider_id: profile.id },
+                data: { rider_id: null }
+            });
+
+            await tx.user.delete({ where: { id: profile.user_id } });
+        });
+
+        res.json({ success: true, message: "Deleted successfully" });
+    } catch (error) {
+        console.error("Delete Rider Error:", error);
+        res.status(500).json({ message: "Delete failed" });
+    }
 };
 
 exports.deleteRestaurant = async (req, res) => {
     try {
-        const { id } = req.params; 
+        const { id } = req.params;
         const profile = await prisma.restaurantProfile.findUnique({ where: { id } });
-        if(!profile) return res.status(404).json({ message: "Not found" });
-        await prisma.user.delete({ where: { id: profile.user_id } });
-        res.json({ message: "Deleted successfully" });
-    } catch (error) { res.status(500).json({ message: "Delete failed" }); }
+        if (!profile) return res.status(404).json({ message: "Restaurant not found" });
+
+        const orderCount = await prisma.order.count({
+            where: { restaurant_id: profile.id }
+        });
+
+        if (orderCount > 0) {
+            return res.status(409).json({
+                message: "Cannot delete a vendor with existing order history. Use Suspend instead to preserve financial records."
+            });
+        }
+
+        await prisma.$transaction(async (tx) => {
+            await tx.promotion.deleteMany({ where: { restaurant_id: profile.id } });
+            await tx.menuItem.deleteMany({ where: { restaurant_id: profile.id } });
+            await tx.transaction.deleteMany({ where: { restaurant_id: profile.id } });
+            await tx.user.delete({ where: { id: profile.user_id } });
+        });
+
+        res.json({ success: true, message: "Deleted successfully" });
+    } catch (error) {
+        console.error("Delete Restaurant Error:", error);
+        res.status(500).json({ message: "Delete failed" });
+    }
 };
 
 // ==========================================

@@ -188,7 +188,7 @@ const trackOrder = async (req, res) => {
         case 'PENDING': currentStep = 1; statusLabel = "Waiting for Confirmation"; break;
         case 'CONFIRMED': case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
         case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
-        case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
+        case 'RIDER_ASSIGNED': case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
         case 'PICKED_UP': case 'ON_THE_WAY': currentStep = 5; statusLabel = "Rider is on the way to you!"; showRider = true; break;
         case 'DELIVERED': currentStep = 6; statusLabel = "Delivered. Enjoy your meal!"; showRider = true; break;
         case 'CANCELLED': currentStep = 0; statusLabel = "Order Cancelled & Refunded"; break;
@@ -281,17 +281,21 @@ const updateStatus = async (req, res) => {
     const updated = await prisma.order.update({ 
         where: { id }, 
         data: { status },
-        include: { restaurant: true, customer: true }
+        include: {
+            restaurant: { include: { zone: true } },
+            customer: true,
+            items: { include: { menu_item: true } }
+        }
     });
 
-    // 🔔 NOTIFICATION: Alert Customer of general status updates (e.g. Preparing)
+    // 🔔 NOTIFICATION: Alert Customer of general status updates
     if (updated.customer) {
         let msg = `Your order is now ${status.replace(/_/g, ' ')}.`;
         if (status === 'CONFIRMED') msg = `The kitchen has accepted your order!`;
         if (status === 'PREPARING') msg = `The kitchen is preparing your food now.`;
+        if (status === 'READY_FOR_PICKUP') msg = `Your food is ready! Looking for a nearby rider.`;
 
-        // Only send if it's a customer-facing status
-        if (['CONFIRMED', 'PREPARING'].includes(status)) {
+        if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
             await notificationService.sendNotification({
                 userId: updated.customer.user_id,
                 title: "Order Update",
@@ -306,21 +310,16 @@ const updateStatus = async (req, res) => {
     // 🚀 OPERATION FLEETPULSE: THE BROADCAST TRIGGER
     if (status === 'READY_FOR_PICKUP') {
         const io = req.app.get('socketio');
-        const zoneRoom = `zone_${updated.restaurant.zone_id}`;
-        
-        // Broadcast to all riders in this zone!
-        io.to(zoneRoom).emit('order_broadcast', {
-            id: updated.id,
-            ticket_number: updated.ticket_number,
-            restaurant_name: updated.restaurant.restaurant_name,
-            restaurant_address: updated.restaurant.address,
-            delivery_address: updated.delivery_address,
-            delivery_fee: updated.delivery_fee,
-            total_amount: updated.total_amount
-        });
+        if (io) {
+            if (updated.restaurant?.zone_id) {
+                const zoneRoom = `zone_${updated.restaurant.zone_id}`;
+                io.to(zoneRoom).emit('order_broadcast', updated);
+            }
+            io.emit('order_broadcast_global', updated);
+        }
     }
 
-    res.json({ success: true, status: updated.status });
+    res.json({ success: true, status: updated.status, order: updated });
   } catch (error) { 
     console.error("Status Update Error:", error);
     res.status(500).json({ error: "Failed to update status" }); 
