@@ -68,14 +68,14 @@ const createOrder = async (req, res) => {
 
     // We still calculate an estimate here for the UI, but the FINAL math happens at delivery
     const restProfile = await prisma.restaurantProfile.findUnique({ where: { id: restaurant_id } });
-    let rawVendorRate = restProfile?.food_commission_rate || 0.20;
-    const vendorCommissionRate = rawVendorRate >= 1 ? rawVendorRate / 100 : rawVendorRate;
+    const vendorCommissionRate = Number(restProfile?.food_commission_rate ?? 20) / 100;
+    const riderCommissionRate = Number(RIDER_COMMISSION_RATE ?? 0.15);
 
-    const vendorShare = foodTotal * (1 - vendorCommissionRate);
-    const platformFoodShare = foodTotal * vendorCommissionRate;
-    const riderShare = deliveryFee * (1 - RIDER_COMMISSION_RATE);
-    const platformDeliveryShare = deliveryFee * RIDER_COMMISSION_RATE;
-    const totalPlatformShare = platformFoodShare + platformDeliveryShare;
+    const platformFoodShare = Math.round(foodTotal * vendorCommissionRate);
+    const vendorShare = Math.round(foodTotal - platformFoodShare);
+    const platformDeliveryShare = Math.round(deliveryFee * riderCommissionRate);
+    const riderShare = Math.round(deliveryFee - platformDeliveryShare);
+    const totalPlatformShare = Math.round(platformFoodShare + platformDeliveryShare);
 
     let customerId = null;
     if (req.user) {

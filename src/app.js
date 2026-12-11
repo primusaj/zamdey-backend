@@ -16,26 +16,56 @@ const menuRoutes = require('./routes/menuRoutes');
 const paymentRoutes = require('./routes/paymentRoutes'); 
 const notificationRoutes = require('./routes/notificationRoutes'); // 🔔 1. IMPORT THIS
 const contentRoutes = require('./routes/contentRoutes'); // 🖼️ IMPORT CONTENT ROUTES
+const supportRoutes = require('./routes/supportRoutes');
 
 dotenv.config();
 
 const app = express();
 const server = http.createServer(app); 
 
+const envOrigins = [
+  process.env.FRONTEND_URL,
+  process.env.DASHBOARD_URL,
+  ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : [])
+]
+  .map((o) => (o ? o.trim() : ''))
+  .filter(Boolean);
+
+const allowedOrigins = Array.from(new Set([
+  'https://zamdey.com',
+  'https://www.zamdey.com',
+  'https://admin.zamdey.com',
+  'https://vendor.zamdey.com',
+  'https://dashboard.zamdey.com',
+  'https://zamdey-dashboard.vercel.app',
+  'https://zamdey-admin.vercel.app',
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:5173',
+  ...envOrigins
+]));
+
+const isOriginAllowed = (origin) => {
+  if (!origin) return true;
+  if (allowedOrigins.includes(origin)) return true;
+  if (/^https:\/\/([a-z0-9-]+\.)?zamdey\.com$/i.test(origin)) return true;
+  return false;
+};
+
 // Configure Socket.io with CORS for Next.js dashboards
 const io = new Server(server, {
   cors: {
-    origin: "*", 
-    methods: ["GET", "POST"]
+    origin: function (origin, callback) {
+      if (isOriginAllowed(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('Not allowed by CORS'));
+      }
+    },
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    credentials: true
   }
 });
-
-const allowedOrigins = [
-  'https://zamdey.com',
-  'https://www.zamdey.com',
-  'https://your-rbac-dashboard.vercel.app', // replace with your actual Vercel URL
-  'http://localhost:3000'
-];
 
 // Make 'io' globally accessible to all controllers
 app.set('socketio', io);
@@ -44,7 +74,7 @@ app.set('socketio', io);
 app.use(cors({
   origin: function (origin, callback) {
     // Allow requests with no origin (like mobile apps, curl, or Postman)
-    if (!origin || allowedOrigins.includes(origin)) {
+    if (isOriginAllowed(origin)) {
       callback(null, true);
     } else {
       callback(new Error('Not allowed by CORS'));
@@ -75,6 +105,7 @@ app.use('/api/menu', menuRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/notifications', notificationRoutes); // 🔔 2. MOUNT THIS
 app.use('/api/content', contentRoutes); // 🖼️ MOUNT CONTENT ROUTES
+app.use('/api/support', supportRoutes);
 
 // ============================================================
 // 📡 SOCKET.IO INFRASTRUCTURE: OPERATION FLEETPULSE

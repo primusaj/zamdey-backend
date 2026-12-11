@@ -249,6 +249,7 @@ const updateSupportInfo = async (req, res) => {
             });
         }
 
+        req.app?.get('socketio')?.emit('platform_settings_updated', updatedSettings);
         res.json({ success: true, message: "Support contacts updated successfully.", contacts: updatedSettings });
     } catch (error) {
         console.error("Settings Update Error:", error);

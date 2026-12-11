@@ -213,7 +213,116 @@ exports.rejectOrder = async (req, res) => {
 };
 
 // ==========================================
-// 4. DEPRECATED ROUTING
+// 4. MOMO PROFILE & ATOMIC PAYOUTS
+// ==========================================
+exports.updateMomoDetails = async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const { momo_provider, momo_number, momo_account_name } = req.body;
+
+    const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: "Rider profile not found" });
+
+    const updated = await prisma.riderProfile.update({
+      where: { id: profile.id },
+      data: {
+        ...(momo_provider !== undefined && {
+          momo_provider: momo_provider ? String(momo_provider).trim().toUpperCase() : null
+        }),
+        ...(momo_number !== undefined && {
+          momo_number: momo_number ? String(momo_number).trim() : null
+        }),
+        ...(momo_account_name !== undefined && {
+          momo_account_name: momo_account_name ? String(momo_account_name).trim() : null
+        })
+      }
+    });
+
+    res.json({
+      success: true,
+      ...updated,
+      is_online: updated.status !== 'OFFLINE',
+      is_busy: updated.status === 'ON_DELIVERY'
+    });
+  } catch (error) {
+    console.error("Update Rider MoMo Error:", error);
+    res.status(500).json({ message: "Failed to update MoMo details" });
+  }
+};
+
+exports.getPayoutRequests = async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: "Rider profile not found" });
+
+    const requests = await prisma.payoutRequest.findMany({
+      where: { rider_id: profile.id },
+      orderBy: { created_at: 'desc' },
+      take: 50
+    });
+
+    res.json(requests);
+  } catch (error) {
+    console.error("Rider Payout History Error:", error);
+    res.status(500).json({ message: "Failed to fetch payout requests" });
+  }
+};
+
+exports.requestPayout = async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const { amount } = req.body;
+    const reqAmount = Math.round(parseFloat(amount));
+
+    if (!Number.isFinite(reqAmount) || reqAmount < 1000) {
+      return res.status(400).json({ message: "Minimum withdrawal is 1,000 XAF." });
+    }
+
+    const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: "Rider profile not found" });
+
+    if (!profile.momo_number || !profile.momo_provider || !profile.momo_account_name) {
+      return res.status(400).json({ message: "Please configure your MoMo details in Settings first." });
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const debited = await tx.riderProfile.updateMany({
+        where: { id: profile.id, wallet_balance: { gte: reqAmount } },
+        data: { wallet_balance: { decrement: reqAmount } }
+      });
+      if (debited.count === 0) {
+        throw new Error('INSUFFICIENT_FUNDS');
+      }
+      return tx.payoutRequest.create({
+        data: {
+          requester_type: 'RIDER',
+          rider_id: profile.id,
+          amount: reqAmount,
+          status: 'PENDING'
+        }
+      });
+    });
+
+    const io = req.app.get('socketio');
+    io?.emit('payout_requested', created);
+
+    res.status(201).json({
+      success: true,
+      message: "Payout request submitted successfully. Awaiting Admin approval.",
+      request: created
+    });
+  } catch (error) {
+    if (error.message === 'INSUFFICIENT_FUNDS') {
+      return res.status(400).json({ message: "Insufficient wallet balance for this withdrawal." });
+    }
+    console.error("Rider Payout Request Error:", error);
+    res.status(500).json({ message: "Failed to process payout request" });
+  }
+};
+
+// ==========================================
+// 5. DEPRECATED ROUTING
 // ==========================================
 exports.acceptOrder = async (req, res) => {
     res.status(400).json({ error: "Use /orders/:id/accept for FleetPulse atomic claim" });

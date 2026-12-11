@@ -75,7 +75,7 @@ router.patch('/menu/:id/status', verifyToken, restaurantController.toggleItemSta
 // ==========================
 // 5. PAYOUTS & WALLET (Vendor Only)
 // ==========================
-// 🚨 NEW: The route to handle the "Cash Out" button
+router.get('/payout-requests', verifyToken, restaurantController.getPayoutRequests);
 router.post('/payout-request', verifyToken, restaurantController.requestPayout);
 
 module.exports = router;

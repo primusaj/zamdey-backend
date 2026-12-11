@@ -46,9 +46,15 @@ enum PaymentStatus {
 }
 
 enum PayoutRequestStatus {
-  PENDING       // Request submitted by vendor, awaiting admin execution
+  PENDING       // Request submitted by vendor or rider, awaiting admin execution
+  PROCESSING    // Atomically locked while PawaPay payout is in flight
   COMPLETED     // Admin processed transfer via PawaPay successfully
-  CANCELLED     // Admin or Vendor rejected the payout request
+  CANCELLED     // Admin or requester rejected/failed the payout request
+}
+
+enum PayoutRequesterType {
+  RESTAURANT
+  RIDER
 }
 
 enum RiderStatus {
@@ -183,6 +189,7 @@ model RiderProfile {
     
   orders                   Order[]
   transactions             Transaction[]
+  payout_requests          PayoutRequest[]
 }
 
 model CustomerProfile {
@@ -357,15 +364,17 @@ model Transaction {
 }
 
 model PayoutRequest {
-  id            String              @id @default(uuid())
-  restaurant_id String
-  restaurant    RestaurantProfile   @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
-  
-  amount        Float
-  status        PayoutRequestStatus @default(PENDING)
-  
-  created_at    DateTime            @default(now())
-  processed_at  DateTime?
+  id                String              @id @default(uuid())
+  requester_type    PayoutRequesterType @default(RESTAURANT)
+  restaurant_id     String?
+  restaurant        RestaurantProfile?  @relation(fields: [restaurant_id], references: [id], onDelete: Cascade)
+  rider_id          String?
+  rider             RiderProfile?       @relation(fields: [rider_id], references: [id], onDelete: Cascade)
+  amount            Float
+  status            PayoutRequestStatus @default(PENDING)
+  pawapay_reference String?             @unique
+  created_at        DateTime            @default(now())
+  processed_at      DateTime?
 }
 
 model Address {

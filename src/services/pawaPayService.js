@@ -23,32 +23,55 @@ const formatPhone = (phone) => {
 };
 
 // 🛠️ HELPER: Determine Carrier (MTN or Orange)
-const getCorrespondent = (cleanPhone) => {
-    // In Cameroon: 67, 65 (partially), 68 are MTN. 69 is Orange.
-    // PawaPay Codes: MTN_MOMO_CMR, ORANGE_MOMO_CMR
-    if (cleanPhone.startsWith('23769')) {
-        return 'ORANGE_MOMO_CMR';
-    }
-    // Defaulting to MTN for 67, 68, and 65
+const getCorrespondent = (cleanPhone, momoProvider = null) => {
+    const provider = typeof momoProvider === 'string' ? momoProvider.trim().toUpperCase() : '';
+    if (provider === 'ORANGE') return 'ORANGE_MOMO_CMR';
+    if (provider === 'MTN') return 'MTN_MOMO_CMR';
+    // Cameroon prefixes: Orange = 69x, 655-659; MTN = 67x, 68x, 650-654
+    if (/^237(69|65[5-9])/.test(cleanPhone)) return 'ORANGE_MOMO_CMR';
     return 'MTN_MOMO_CMR';
+};
+
+const sanitizeDescription = (description, fallback = 'Zamdey Payout') => {
+    return (
+        String(description || fallback)
+            .replace(/[^a-zA-Z0-9 ]/g, '')
+            .trim()
+            .slice(0, 22) || fallback
+    );
 };
 
 // ==========================================
 // 1. DEPOSITS (PAY-INS: Customers paying for food)
 // ==========================================
-exports.initiateCharge = async (amount, phoneNumber, orderId) => {
-    const depositId = uuidv4(); 
+exports.initiateCharge = async (amount, phoneNumber, orderId, momoProvider = null) => {
+    const depositId = uuidv4();
     const cleanPhone = formatPhone(phoneNumber);
-    const correspondent = getCorrespondent(cleanPhone);
+    const correspondent = getCorrespondent(cleanPhone, momoProvider);
+    const roundedAmount = Math.round(Number(amount));
+    const safeDesc = sanitizeDescription(`Zamdey Order ${String(orderId || '').substring(0, 8)}`, 'Zamdey Order');
 
-    console.log(`🔌 PawaPay [DEPOSIT]: Charging ${amount} XAF via ${correspondent} for Order ${orderId}`);
+    if (!cleanPhone || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+        return { success: false, error: 'Invalid deposit phone number or amount' };
+    }
+
+    if (!CONFIG.token) {
+        if (process.env.NODE_ENV === 'production') {
+            console.error("❌ PawaPay Deposit Error: PAWAPAY_TOKEN is missing in production.");
+            return { success: false, error: 'PawaPay token is not configured' };
+        }
+        console.log("⚠️ SIMULATION: PawaPay keys missing. Simulating Deposit Success.");
+        return { success: true, status: 'SIMULATED', depositId: depositId };
+    }
+
+    console.log(`🔌 PawaPay [DEPOSIT]: Charging ${roundedAmount} XAF via ${correspondent} for Order ${orderId}`);
 
     try {
         const response = await axios.post(
             `${CONFIG.baseUrl}/deposits`,
             {
                 depositId: depositId,
-                amount: amount.toString(),
+                amount: roundedAmount.toString(),
                 currency: "XAF",
                 country: "CMR",
                 correspondent: correspondent,
@@ -56,7 +79,7 @@ exports.initiateCharge = async (amount, phoneNumber, orderId) => {
                     type: "MSISDN",
                     address: cleanPhone
                 },
-                statementDescription: `Zamdey Order ${orderId.substring(0, 8)}`
+                statementDescription: safeDesc
             },
             {
                 headers: {
@@ -66,42 +89,56 @@ exports.initiateCharge = async (amount, phoneNumber, orderId) => {
             }
         );
 
-        return { 
-            success: true, 
-            status: 'PENDING', 
-            depositId: depositId, 
-            originalData: response.data 
+        return {
+            success: true,
+            status: 'PENDING',
+            depositId: depositId,
+            originalData: response.data
         };
 
     } catch (error) {
         console.error("❌ PawaPay Deposit Error:", error.response?.data || error.message);
-
-        // 🛡️ DEV FALLBACK: Prevent crashing if testing locally without keys
-        if (!CONFIG.token && process.env.NODE_ENV !== 'production') {
-            console.log("⚠️ SIMULATION: PawaPay keys missing. Simulating Deposit Success.");
-            return { success: true, status: 'SIMULATED', depositId: depositId };
-        }
-
-        return { success: false, error: error.message };
+        return { success: false, error: error.response?.data?.failureReason?.failureMessage || error.message };
     }
 };
 
 // ==========================================
 // 2. PAYOUTS (DISBURSEMENTS: Vendors & Riders cashing out)
 // ==========================================
-exports.initiatePayout = async (amount, phoneNumber, payoutReference, description = "Zamdey Payout") => {
+exports.initiatePayout = async (
+    amount,
+    phoneNumber,
+    payoutReference,
+    description = 'Zamdey Payout',
+    momoProvider = null
+) => {
     const payoutId = uuidv4(); // Unique ID for PawaPay tracking
     const cleanPhone = formatPhone(phoneNumber);
-    const correspondent = getCorrespondent(cleanPhone);
+    const correspondent = getCorrespondent(cleanPhone, momoProvider);
+    const roundedAmount = Math.round(Number(amount));
+    const safeDesc = sanitizeDescription(description, 'Zamdey Payout');
 
-    console.log(`💸 PawaPay [PAYOUT]: Sending ${amount} XAF to ${cleanPhone} via ${correspondent} (Ref: ${payoutReference})`);
+    if (!cleanPhone || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+        return { success: false, error: 'Invalid payout phone number or amount' };
+    }
+
+    if (!CONFIG.token) {
+        if (process.env.NODE_ENV === 'production') {
+            console.error("❌ PawaPay Payout Error: PAWAPAY_TOKEN is missing in production.");
+            return { success: false, error: 'PawaPay token is not configured' };
+        }
+        console.log("⚠️ SIMULATION: PawaPay keys missing. Simulating Payout Success.");
+        return { success: true, status: 'SIMULATED', payoutId: payoutId };
+    }
+
+    console.log(`💸 PawaPay [PAYOUT]: Sending ${roundedAmount} XAF to ${cleanPhone} via ${correspondent} (Ref: ${payoutReference})`);
 
     try {
         const response = await axios.post(
             `${CONFIG.baseUrl}/payouts`,
             {
                 payoutId: payoutId,
-                amount: amount.toString(),
+                amount: roundedAmount.toString(),
                 currency: "XAF",
                 country: "CMR",
                 correspondent: correspondent,
@@ -109,7 +146,7 @@ exports.initiatePayout = async (amount, phoneNumber, payoutReference, descriptio
                     type: "MSISDN",
                     address: cleanPhone
                 },
-                statementDescription: description
+                statementDescription: safeDesc
             },
             {
                 headers: {
@@ -119,21 +156,15 @@ exports.initiatePayout = async (amount, phoneNumber, payoutReference, descriptio
             }
         );
 
-        return { 
-            success: true, 
-            status: 'PENDING', 
-            payoutId: payoutId, 
-            originalData: response.data 
+        return {
+            success: true,
+            status: 'PENDING',
+            payoutId: payoutId,
+            originalData: response.data
         };
 
     } catch (error) {
         console.error("❌ PawaPay Payout Error:", error.response?.data || error.message);
-
-        if (!CONFIG.token && process.env.NODE_ENV !== 'production') {
-            console.log("⚠️ SIMULATION: PawaPay keys missing. Simulating Payout Success.");
-            return { success: true, status: 'SIMULATED', payoutId: payoutId };
-        }
-
-        return { success: false, error: error.message };
+        return { success: false, error: error.response?.data?.failureReason?.failureMessage || error.message };
     }
 };

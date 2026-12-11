@@ -118,20 +118,19 @@ exports.getDashboardStats = async (req, res) => {
       _sum: { restaurant_profit: true, total_amount: true }
     });
 
-    const payouts = await prisma.payoutRequest.aggregate({
-      where: { restaurant_id: profile.id, status: { in: ['PENDING', 'COMPLETED'] } },
-      _sum: { amount: true }
+    const payoutRequests = await prisma.payoutRequest.findMany({
+      where: { restaurant_id: profile.id },
+      orderBy: { created_at: 'desc' },
+      take: 50
     });
 
     const totalEarned = financials._sum.restaurant_profit || 0;
-    const totalPayouts = payouts._sum.amount || 0;
-    const trueAvailableBalance = totalEarned - totalPayouts;
+    const availableWallet = Math.max(0, Math.floor(profile.wallet_balance || 0));
 
     const [activeOrders, completedOrders] = await Promise.all([
       prisma.order.count({ 
         where: { 
           restaurant_id: profile.id,
-          // 🚨 FIX: Added ACCEPTED so stats don't drop during fleet handover
           status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] } 
         } 
       }),
@@ -148,7 +147,6 @@ exports.getDashboardStats = async (req, res) => {
         id: true,
         ticket_number: true,
         status: true,
-        // Removed total_amount: true to keep platform metrics totally secure
         restaurant_profit: true,
         created_at: true,
         items: {
@@ -158,10 +156,12 @@ exports.getDashboardStats = async (req, res) => {
     });
 
     res.json({
-      net_earnings: trueAvailableBalance > 0 ? trueAvailableBalance : 0, 
-      lifetime_earnings: totalEarned, // 🚀 ADDED: Sends total lifetime profit securely
+      net_earnings: availableWallet,
+      wallet_balance: availableWallet,
+      lifetime_earnings: totalEarned,
       active_count: activeOrders,
       completed_count: completedOrders,
+      payout_requests: payoutRequests,
       orders: recentOrders.map(o => ({
          ...o,
          effective_profit: o.status === 'DELIVERED' ? (o.restaurant_profit || 0) : 0
@@ -515,14 +515,35 @@ exports.toggleItemStatus = async (req, res) => {
 // 6. PAYOUTS & WALLET
 // ==========================================
 
+exports.getPayoutRequests = async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const profile = await prisma.restaurantProfile.findUnique({
+      where: { user_id: userId }
+    });
+    if (!profile) return res.status(404).json({ message: "Profile not found" });
+
+    const requests = await prisma.payoutRequest.findMany({
+      where: { restaurant_id: profile.id },
+      orderBy: { created_at: 'desc' },
+      take: 50
+    });
+
+    res.json(requests);
+  } catch (error) {
+    console.error("Get Vendor Payout Requests Error:", error);
+    res.status(500).json({ message: "Failed to fetch payout requests" });
+  }
+};
+
 exports.requestPayout = async (req, res) => {
   try {
     const userId = req.user.id || req.user.userId;
     const { amount } = req.body;
-    const requestedAmount = parseFloat(amount);
+    const reqAmount = Math.round(parseFloat(amount));
 
-    if (!requestedAmount || requestedAmount <= 0) {
-      return res.status(400).json({ message: "Invalid withdrawal amount" });
+    if (!Number.isFinite(reqAmount) || reqAmount < 1000) {
+      return res.status(400).json({ message: "Minimum withdrawal is 1,000 XAF." });
     }
 
     const profile = await prisma.restaurantProfile.findUnique({
@@ -535,26 +556,36 @@ exports.requestPayout = async (req, res) => {
       return res.status(400).json({ message: "Please configure your MoMo details in Settings first." });
     }
 
-    if (requestedAmount > profile.wallet_balance) {
-      return res.status(400).json({ message: `Insufficient funds. Max available: ${profile.wallet_balance} XAF` });
-    }
-
-    const result = await prisma.$transaction([
-      prisma.payoutRequest.create({
+    const created = await prisma.$transaction(async (tx) => {
+      const debited = await tx.restaurantProfile.updateMany({
+        where: { id: profile.id, wallet_balance: { gte: reqAmount } },
+        data: { wallet_balance: { decrement: reqAmount } },
+      });
+      if (debited.count === 0) {
+        throw new Error('INSUFFICIENT_FUNDS');
+      }
+      return tx.payoutRequest.create({
         data: {
+          requester_type: 'RESTAURANT',
           restaurant_id: profile.id,
-          amount: requestedAmount,
-          status: 'PENDING'
-        }
-      }),
-      prisma.restaurantProfile.update({
-        where: { id: profile.id },
-        data: { wallet_balance: { decrement: requestedAmount } }
-      })
-    ]);
+          amount: reqAmount,
+          status: 'PENDING',
+        },
+      });
+    });
 
-    res.status(201).json({ message: "Payout request submitted successfully. Awaiting Admin approval.", request: result[0] });
+    const io = req.app.get('socketio');
+    io?.emit('payout_requested', created);
+
+    res.status(201).json({
+      success: true,
+      message: "Payout request submitted successfully. Awaiting Admin approval.",
+      request: created
+    });
   } catch (error) {
+    if (error.message === 'INSUFFICIENT_FUNDS') {
+      return res.status(400).json({ message: "Insufficient wallet balance for this withdrawal." });
+    }
     console.error("Payout Request Error:", error);
     res.status(500).json({ message: "Failed to process payout request" });
   }

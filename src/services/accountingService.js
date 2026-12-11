@@ -21,30 +21,30 @@ exports.finalizeOrderFinancials = async (orderId) => {
             if (order.status === 'DELIVERED') throw new Error("Financials already finalized for this order");
 
             // 2. Define the base amounts
-            const deliveryFee = order.delivery_fee || 0;
-            const mealCost = order.total_amount - deliveryFee;
+            const deliveryFee = Math.round(Number(order.delivery_fee ?? 0));
+            const mealCost = Math.round(Number(order.total_amount ?? 0) - deliveryFee);
 
-            // 3. Fetch dynamic commission rates from your EXACT schema fields
-            const vendorCommissionRate = order.restaurant.food_commission_rate || 10; 
-            const riderCommissionRate = order.rider.delivery_commission_rate || 15;
+            // 3. Fetch dynamic commission rates from your EXACT schema fields (preserve 0%!)
+            const vendorCommissionRate = Number(order.restaurant?.food_commission_rate ?? 10);
+            const riderCommissionRate = Number(order.rider?.delivery_commission_rate ?? 15);
 
-            // 4. Calculate the Splits
-            const vendorCommissionAmount = mealCost * (vendorCommissionRate / 100);
-            const riderCommissionAmount = deliveryFee * (riderCommissionRate / 100);
+            // 4. Calculate the Splits (rounded to integer XAF)
+            const vendorCommissionAmount = Math.round(mealCost * (vendorCommissionRate / 100));
+            const riderCommissionAmount = Math.round(deliveryFee * (riderCommissionRate / 100));
 
-            const netVendorProfit = mealCost - vendorCommissionAmount;
-            const netRiderProfit = deliveryFee - riderCommissionAmount;
-            const totalPlatformRevenue = vendorCommissionAmount + riderCommissionAmount;
+            const netVendorProfit = Math.round(mealCost - vendorCommissionAmount);
+            const netRiderProfit = Math.round(deliveryFee - riderCommissionAmount);
+            const totalPlatformRevenue = Math.round(vendorCommissionAmount + riderCommissionAmount);
 
             // 5. Update the Order to lock in the historical financial record
             const finalizedOrder = await tx.order.update({
                 where: { id: orderId },
                 data: {
                     status: 'DELIVERED',
-                    payment_status: 'SETTLED', // 🚨 Updated to match your PaymentStatus enum
+                    payment_status: 'SETTLED',
                     restaurant_profit: netVendorProfit,
                     rider_profit: netRiderProfit,
-                    platform_profit: totalPlatformRevenue // 🚨 Updated to match your schema
+                    platform_profit: totalPlatformRevenue
                 }
             });
 

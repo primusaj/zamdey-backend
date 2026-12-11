@@ -1,5 +1,6 @@
 const { PrismaClient } = require('@prisma/client');
 const prisma = new PrismaClient();
+const bcrypt = require('bcryptjs');
 const pawaPayService = require('../services/pawaPayService'); // 🚀 INJECTED PAWAPAY SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
 
@@ -61,35 +62,79 @@ exports.getAnalytics = async (req, res) => {
   }
 };
 
-// Master Financial Ledger & Vendor Queue (For Finances.jsx)
+// Master Financial Ledger & Vendor/Rider Payout Queues (For Finances.jsx)
 exports.getFinancesOverview = async (req, res) => {
   try {
-    const ledger = await prisma.order.aggregate({
-      where: { status: 'DELIVERED' },
-      _sum: { total_amount: true, platform_profit: true, rider_profit: true }
-    });
-
-    const pendingVendorPayouts = await prisma.payoutRequest.aggregate({
-      where: { status: 'PENDING' },
-      _sum: { amount: true }
-    });
-
-    const vendorRequests = await prisma.payoutRequest.findMany({
-      where: { status: 'PENDING' },
-      orderBy: { created_at: 'desc' },
-      include: {
-        restaurant: {
-          select: { restaurant_name: true, momo_number: true, momo_provider: true, momo_account_name: true }
+    const [ledger, systemPayouts, pendingRequests, payoutHistory] = await Promise.all([
+      prisma.order.aggregate({
+        where: { status: 'DELIVERED' },
+        _sum: { total_amount: true, platform_profit: true, rider_profit: true }
+      }),
+      prisma.transaction.aggregate({
+        where: { is_system_money: true, type: 'PAYOUT' },
+        _sum: { amount: true }
+      }),
+      prisma.payoutRequest.findMany({
+        where: { status: 'PENDING' },
+        orderBy: { created_at: 'desc' },
+        include: {
+          restaurant: {
+            select: { id: true, restaurant_name: true, momo_number: true, momo_provider: true, momo_account_name: true }
+          },
+          rider: {
+            select: {
+              id: true,
+              momo_number: true,
+              momo_provider: true,
+              momo_account_name: true,
+              user: { select: { full_name: true } }
+            }
+          }
         }
-      }
-    });
+      }),
+      prisma.payoutRequest.findMany({
+        where: { status: { in: ['COMPLETED', 'CANCELLED'] } },
+        orderBy: { processed_at: 'desc' },
+        take: 100,
+        include: {
+          restaurant: {
+            select: { id: true, restaurant_name: true, momo_number: true, momo_provider: true, momo_account_name: true }
+          },
+          rider: {
+            select: {
+              id: true,
+              momo_number: true,
+              momo_provider: true,
+              momo_account_name: true,
+              user: { select: { full_name: true } }
+            }
+          }
+        }
+      })
+    ]);
+
+    const vendorRequests = pendingRequests.filter(
+      (r) => r.requester_type === 'RESTAURANT' || (r.restaurant_id && !r.rider_id)
+    );
+    const riderRequests = pendingRequests.filter(
+      (r) => r.requester_type === 'RIDER' || Boolean(r.rider_id)
+    );
+
+    const pendingVendorTotal = vendorRequests.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    const pendingRiderTotal = riderRequests.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    const netRevenue = ledger._sum.platform_profit || 0;
+    const withdrawnTotal = systemPayouts._sum.amount || 0;
 
     res.json({
       gross_revenue: ledger._sum.total_amount || 0,
-      net_revenue: ledger._sum.platform_profit || 0,
+      net_revenue: netRevenue,
+      available_platform_balance: Math.max(0, Math.floor(netRevenue - withdrawnTotal)),
       rider_payouts: ledger._sum.rider_profit || 0,
-      pending_vendor_payouts: pendingVendorPayouts._sum.amount || 0,
-      vendor_requests: vendorRequests 
+      pending_vendor_payouts: pendingVendorTotal,
+      pending_rider_payouts: pendingRiderTotal,
+      vendor_requests: vendorRequests,
+      rider_requests: riderRequests,
+      payout_history: payoutHistory
     });
   } catch (error) {
     console.error("Finances Fetch Error:", error);
@@ -220,9 +265,26 @@ exports.getPendingApprovals = async (req, res) => {
 
 exports.getAllRiders = async (req, res) => {
   try {
-    const riders = await prisma.riderProfile.findMany({ include: { user: { select: { id: true, full_name: true, email: true, phone: true } } } });
+    const riders = await prisma.riderProfile.findMany({
+      include: { user: { select: { id: true, full_name: true, email: true, phone: true } } }
+    });
     const formatted = riders.map(r => ({
-      id: r.id, user_id: r.user.id, name: r.user.full_name, phone: r.phone || r.user.phone, current_zone: r.current_zone || "Unassigned", account_status: r.account_status, commission_rate: r.delivery_commission_rate, wallet_balance: r.wallet_balance, is_online: r.status !== 'OFFLINE', is_busy: r.status === 'ON_DELIVERY' 
+      id: r.id,
+      user_id: r.user.id,
+      name: r.user.full_name,
+      email: r.user.email,
+      phone: r.phone || r.user.phone,
+      current_zone: r.current_zone || "Unassigned",
+      account_status: r.account_status,
+      commission_rate: r.delivery_commission_rate,
+      wallet_balance: r.wallet_balance,
+      momo_number: r.momo_number,
+      momo_provider: r.momo_provider,
+      momo_account_name: r.momo_account_name,
+      vehicle_type: r.vehicle_type,
+      plate_number: r.plate_number,
+      is_online: r.status !== 'OFFLINE',
+      is_busy: r.status === 'ON_DELIVERY'
     }));
     res.json(formatted);
   } catch (error) { res.status(500).json({ message: 'Error fetching riders' }); }
@@ -230,12 +292,185 @@ exports.getAllRiders = async (req, res) => {
 
 exports.getAllRestaurants = async (req, res) => {
   try {
-    const restaurants = await prisma.restaurantProfile.findMany({ include: { user: { select: { full_name: true, phone: true } }, zone: true } });
+    const [restaurants, deliveredRevenues] = await Promise.all([
+      prisma.restaurantProfile.findMany({
+        include: { user: { select: { full_name: true, email: true, phone: true } }, zone: true }
+      }),
+      prisma.order.groupBy({
+        by: ['restaurant_id'],
+        where: { status: 'DELIVERED' },
+        _sum: { total_amount: true }
+      })
+    ]);
+
+    const revenueMap = new Map(
+      deliveredRevenues.map(item => [item.restaurant_id, item._sum.total_amount || 0])
+    );
+
     const formatted = restaurants.map(r => ({
-      id: r.id, name: r.restaurant_name, phone: r.phone || r.user.phone, address: r.address, is_open: r.is_open, account_status: r.account_status, commission_rate: r.food_commission_rate, wallet_balance: r.wallet_balance, zone: r.zone ? r.zone.name : "No Zone"
+      id: r.id,
+      user_id: r.user_id,
+      name: r.restaurant_name,
+      owner: r.user?.full_name,
+      email: r.user?.email,
+      phone: r.phone || r.user?.phone,
+      address: r.address,
+      is_open: r.is_open,
+      account_status: r.account_status,
+      commission_rate: r.food_commission_rate,
+      wallet_balance: r.wallet_balance,
+      zone_id: r.zone_id,
+      zone: r.zone ? r.zone.name : "No Zone",
+      momo_number: r.momo_number,
+      momo_provider: r.momo_provider,
+      momo_account_name: r.momo_account_name,
+      total_revenue: revenueMap.get(r.id) || 0
     }));
     res.json(formatted);
   } catch (error) { res.status(500).json({ message: 'Error fetching restaurants' }); }
+};
+
+exports.createRestaurant = async (req, res) => {
+  try {
+    const {
+      full_name,
+      email,
+      password,
+      phone,
+      restaurant_name,
+      address,
+      zone_id,
+      commission_rate,
+      food_commission_rate,
+      momo_number,
+      momo_provider,
+      momo_account_name
+    } = req.body;
+
+    if (!email || !password || !(restaurant_name || full_name)) {
+      return res.status(400).json({ message: "Email, password, and restaurant name are required." });
+    }
+
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      return res.status(400).json({ message: "A user with this email already exists." });
+    }
+
+    const rawRate = food_commission_rate !== undefined && food_commission_rate !== null && food_commission_rate !== ''
+      ? food_commission_rate
+      : commission_rate;
+    const parsedRate = rawRate !== undefined && rawRate !== null && rawRate !== '' ? parseFloat(rawRate) : 10.0;
+    const rate = Number.isFinite(parsedRate) ? parsedRate : 10.0;
+
+    const password_hash = await bcrypt.hash(password, 10);
+
+    const createdUser = await prisma.user.create({
+      data: {
+        full_name: full_name || restaurant_name,
+        email,
+        phone: phone || null,
+        password_hash,
+        role: 'RESTAURANT',
+        restaurant_profile: {
+          create: {
+            restaurant_name: restaurant_name || full_name,
+            phone: phone || null,
+            address: address || null,
+            zone_id: zone_id || null,
+            account_status: 'ACTIVE',
+            is_open: true,
+            food_commission_rate: rate,
+            wallet_balance: 0.0,
+            momo_number: momo_number || null,
+            momo_provider: momo_provider ? String(momo_provider).trim().toUpperCase() : null,
+            momo_account_name: momo_account_name || null
+          }
+        }
+      },
+      include: { restaurant_profile: { include: { zone: true } } }
+    });
+
+    res.status(201).json({
+      success: true,
+      message: "Restaurant created and activated.",
+      restaurant: createdUser.restaurant_profile
+    });
+  } catch (error) {
+    console.error("Create Restaurant Error:", error);
+    res.status(500).json({ message: "Failed to create restaurant" });
+  }
+};
+
+exports.createRider = async (req, res) => {
+  try {
+    const {
+      full_name,
+      email,
+      password,
+      phone,
+      current_zone,
+      zone_id,
+      vehicle_type,
+      plate_number,
+      commission_rate,
+      delivery_commission_rate,
+      momo_number,
+      momo_provider,
+      momo_account_name
+    } = req.body;
+
+    if (!full_name || !email || !password) {
+      return res.status(400).json({ message: "Full name, email, and password are required." });
+    }
+
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      return res.status(400).json({ message: "A user with this email already exists." });
+    }
+
+    const rawRate = delivery_commission_rate !== undefined && delivery_commission_rate !== null && delivery_commission_rate !== ''
+      ? delivery_commission_rate
+      : commission_rate;
+    const parsedRate = rawRate !== undefined && rawRate !== null && rawRate !== '' ? parseFloat(rawRate) : 15.0;
+    const rate = Number.isFinite(parsedRate) ? parsedRate : 15.0;
+
+    const password_hash = await bcrypt.hash(password, 10);
+
+    const createdUser = await prisma.user.create({
+      data: {
+        full_name,
+        email,
+        phone: phone || null,
+        password_hash,
+        role: 'RIDER',
+        rider_profile: {
+          create: {
+            phone: phone || null,
+            current_zone: current_zone || zone_id || "Unassigned",
+            vehicle_type: vehicle_type || "BIKE",
+            plate_number: plate_number || null,
+            account_status: 'ACTIVE',
+            status: 'AVAILABLE',
+            delivery_commission_rate: rate,
+            wallet_balance: 0.0,
+            momo_number: momo_number || null,
+            momo_provider: momo_provider ? String(momo_provider).trim().toUpperCase() : null,
+            momo_account_name: momo_account_name || null
+          }
+        }
+      },
+      include: { rider_profile: true }
+    });
+
+    res.status(201).json({
+      success: true,
+      message: "Rider created and activated.",
+      rider: createdUser.rider_profile
+    });
+  } catch (error) {
+    console.error("Create Rider Error:", error);
+    res.status(500).json({ message: "Failed to create rider" });
+  }
 };
 
 exports.updateRestaurantCommission = async (req, res) => {
@@ -257,7 +492,10 @@ exports.updateRiderCommission = async (req, res) => {
 exports.approveUser = async (req, res) => {
   try {
     const { profile_id, type, commission_rate, zone_id } = req.body; 
-    const rate = parseFloat(commission_rate) || 15.0; 
+    const parsedRate = commission_rate !== undefined && commission_rate !== null && commission_rate !== ''
+      ? parseFloat(commission_rate)
+      : 15.0;
+    const rate = Number.isFinite(parsedRate) ? parsedRate : 15.0;
     let userId = null;
 
     if (type === 'RIDER') {
@@ -337,168 +575,417 @@ exports.deleteRestaurant = async (req, res) => {
 // 🛵 RIDER PAYROLL (Batch Process)
 exports.processRiderPayouts = async (req, res) => {
   try {
-      const riders = await prisma.riderProfile.findMany({ 
-          where: { wallet_balance: { gt: 0 } } 
+      const riders = await prisma.riderProfile.findMany({
+          where: { wallet_balance: { gt: 0 } }
       });
       if (riders.length === 0) return res.status(400).json({ message: "No riders currently require payouts." });
 
       let successful = 0;
       let failed = 0;
+      const io = req.app.get('socketio');
 
       for (const rider of riders) {
-          if (!rider.momo_number) {
+          const payoutAmount = Math.floor(rider.wallet_balance || 0);
+          if (payoutAmount <= 0 || !rider.momo_number) {
               failed++;
-              continue; // Skip riders with no MoMo number configured
+              continue;
           }
 
           // 🚀 FIRE REAL MONEY VIA PAWAPAY
           const payoutResult = await pawaPayService.initiatePayout(
-              rider.wallet_balance, 
-              rider.momo_number, 
-              `RIDER_${rider.id.substring(0, 8)}`, 
-              'Batch payroll disbursement to Rider'
+              payoutAmount,
+              rider.momo_number,
+              `RIDER_${rider.id.substring(0, 8)}`,
+              'Zamdey Fleet Pay',
+              rider.momo_provider
           );
 
           if (payoutResult.success) {
-              // Only deduct wallet if PawaPay accepted the transfer!
-              await prisma.$transaction([
-                  prisma.transaction.create({
-                      data: {
-                          amount: rider.wallet_balance, type: 'PAYOUT',
-                          description: 'Batch payroll disbursement to Rider', rider_id: rider.id, is_system_money: false
+              try {
+                  await prisma.$transaction(async (tx) => {
+                      const debited = await tx.riderProfile.updateMany({
+                          where: { id: rider.id, wallet_balance: { gte: payoutAmount } },
+                          data: { wallet_balance: { decrement: payoutAmount } }
+                      });
+                      if (debited.count === 0) {
+                          throw new Error('INSUFFICIENT_FUNDS');
                       }
-                  }),
-                  prisma.riderProfile.update({ where: { id: rider.id }, data: { wallet_balance: 0.0 } })
-              ]);
-              successful++;
+                      await tx.transaction.create({
+                          data: {
+                              amount: payoutAmount,
+                              type: 'PAYOUT',
+                              description: 'Zamdey Fleet Pay',
+                              rider_id: rider.id,
+                              is_system_money: false
+                          }
+                      });
+                  });
+                  successful++;
 
-              // 🔔 NOTIFICATION: Alert the Rider of the Payout
-              await notificationService.sendNotification({
-                  userId: rider.user_id,
-                  title: "Payroll Processed 💸",
-                  body: `Your earnings of ${rider.wallet_balance.toLocaleString()} XAF have been securely sent to your Mobile Money account!`,
-                  type: "PAYOUT_UPDATE",
-                  io: req.app.get('socketio')
-              });
-
+                  // 🔔 NOTIFICATION: Alert the Rider of the Payout
+                  await notificationService.sendNotification({
+                      userId: rider.user_id,
+                      title: "Payroll Processed 💸",
+                      body: `Your earnings of ${payoutAmount.toLocaleString()} XAF have been securely sent to your Mobile Money account!`,
+                      type: "PAYOUT_UPDATE",
+                      io: io
+                  });
+              } catch (txErr) {
+                  console.error(`Batch ledger update failed for Rider ${rider.id}:`, txErr.message);
+                  failed++;
+              }
           } else {
               console.error(`Payout Failed for Rider ${rider.id}:`, payoutResult.error);
-              failed++; // Money is kept safe in their virtual wallet to try again later
+              failed++;
           }
       }
 
       res.json({ success: true, message: `Payroll processed: ${successful} paid, ${failed} failed.` });
-  } catch (error) { 
+  } catch (error) {
       console.error("Rider payroll processing failed:", error);
-      res.status(500).json({ message: "Rider payroll processing failed" }); 
+      res.status(500).json({ message: "Rider payroll processing failed" });
   }
 };
 
-// 🏢 VENDOR PAYOUT (Individual Approval)
-exports.approveVendorPayout = async (req, res) => {
+// 🛵 SINGLE RIDER SETTLE (POST /api/admin/payout/:id)
+exports.processSingleRiderPayout = async (req, res) => {
   try {
-      const { id } = req.params; 
-      const request = await prisma.payoutRequest.findUnique({ 
+      const { id } = req.params;
+      const { amount, paymentMethod, referenceNote } = req.body;
+
+      let rider = await prisma.riderProfile.findUnique({ where: { id }, include: { user: true } });
+      if (!rider) {
+          rider = await prisma.riderProfile.findUnique({ where: { user_id: id }, include: { user: true } });
+      }
+      if (!rider) return res.status(404).json({ message: "Rider not found." });
+
+      const reqAmount = Math.round(parseFloat(amount));
+      if (!Number.isFinite(reqAmount) || reqAmount < 500) {
+          return res.status(400).json({ message: "Minimum rider payout is 500 XAF." });
+      }
+      if (reqAmount > (rider.wallet_balance || 0)) {
+          return res.status(400).json({ message: `Insufficient balance. Available: ${Math.floor(rider.wallet_balance || 0)} XAF` });
+      }
+
+      const method = String(paymentMethod || 'MOMO').trim().toUpperCase();
+      let pawapayId = null;
+
+      if (method !== 'CASH') {
+          if (!rider.momo_number) {
+              return res.status(400).json({ message: "Rider has no MoMo number configured." });
+          }
+
+          const payoutResult = await pawaPayService.initiatePayout(
+              reqAmount,
+              rider.momo_number,
+              `RIDER_${rider.id.substring(0, 8)}`,
+              'Zamdey Rider Pay',
+              rider.momo_provider
+          );
+
+          if (!payoutResult.success) {
+              return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+          }
+          pawapayId = payoutResult.payoutId;
+      }
+
+      const txLog = await prisma.$transaction(async (tx) => {
+          const debited = await tx.riderProfile.updateMany({
+              where: { id: rider.id, wallet_balance: { gte: reqAmount } },
+              data: { wallet_balance: { decrement: reqAmount } }
+          });
+          if (debited.count === 0) {
+              throw new Error('INSUFFICIENT_FUNDS');
+          }
+
+          return tx.transaction.create({
+              data: {
+                  amount: reqAmount,
+                  type: 'PAYOUT',
+                  description: referenceNote
+                      ? `Rider settlement (${method}): ${referenceNote}`
+                      : `Rider settlement (${method})${pawapayId ? ` [${pawapayId}]` : ''}`,
+                  rider_id: rider.id,
+                  is_system_money: false
+              }
+          });
+      });
+
+      const io = req.app.get('socketio');
+      await notificationService.sendNotification({
+          userId: rider.user_id,
+          title: "Payout Processed 💸",
+          body: `${reqAmount.toLocaleString()} XAF has been settled (${method}) from your rider wallet.`,
+          type: "PAYOUT_UPDATE",
+          io: io
+      });
+
+      res.json({
+          success: true,
+          message: `Successfully settled ${reqAmount.toLocaleString()} XAF for ${rider.user?.full_name || 'Rider'}.`,
+          payoutId: pawapayId,
+          transaction: txLog
+      });
+  } catch (error) {
+      if (error.message === 'INSUFFICIENT_FUNDS') {
+          return res.status(400).json({ message: "Insufficient rider wallet balance." });
+      }
+      console.error("Single Rider Payout Error:", error);
+      res.status(500).json({ message: "Failed to process rider payout" });
+  }
+};
+
+// 🏢🛵 GENERALIZED PAYOUT APPROVAL (Handles both RESTAURANT and RIDER PayoutRequests)
+exports.approveVendorPayout = async (req, res) => {
+  const { id } = req.params;
+  let lockedByMe = false;
+
+  try {
+      const request = await prisma.payoutRequest.findUnique({
           where: { id },
-          include: { restaurant: true } // Fetch MoMo details
-      });
-      
-      if (!request || request.status !== 'PENDING') {
-          return res.status(400).json({ message: "Invalid or already processed request." });
-      }
-
-      if (!request.restaurant.momo_number) {
-          return res.status(400).json({ message: "Restaurant has no MoMo number configured." });
-      }
-
-      // 🚀 FIRE REAL MONEY VIA PAWAPAY
-      const payoutResult = await pawaPayService.initiatePayout(
-          request.amount, 
-          request.restaurant.momo_number, 
-          `VENDOR_${request.id.substring(0, 8)}`, 
-          'Vendor requested payout approved by Admin'
-      );
-
-      if (!payoutResult.success) {
-          return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
-      }
-
-      // Transfer succeeded! Update database to COMPLETED
-      const updateReq = prisma.payoutRequest.update({
-          where: { id }, data: { status: 'COMPLETED', processed_at: new Date() }
-      });
-
-      const createLog = prisma.transaction.create({
-          data: {
-              amount: request.amount, type: 'PAYOUT',
-              description: `Vendor requested payout approved by Admin`, restaurant_id: request.restaurant_id, is_system_money: false
+          include: {
+              restaurant: true,
+              rider: { include: { user: true } }
           }
       });
 
-      await prisma.$transaction([updateReq, createLog]);
-
-      // 🔔 NOTIFICATION: Alert the Vendor of the Payout
-      await notificationService.sendNotification({
-          userId: request.restaurant.user_id,
-          title: "Payout Approved 💸",
-          body: `Your withdrawal of ${request.amount.toLocaleString()} XAF has been successfully processed and sent to your account!`,
-          type: "PAYOUT_UPDATE",
-          io: req.app.get('socketio')
-      });
-
-      res.json({ success: true, message: 'Vendor payout marked as completed and money sent.' });
-  } catch (error) { 
-      console.error("Failed to approve vendor payout:", error);
-      res.status(500).json({ message: "Failed to approve vendor payout" }); 
-  }
-};
-
-// 🛑 NEW: REJECT & REFUND VENDOR PAYOUT
-exports.rejectVendorPayout = async (req, res) => {
-  try {
-      const { id } = req.params; 
-      
-      const request = await prisma.payoutRequest.findUnique({ 
-          where: { id },
-          include: { restaurant: true } // 🚨 Added so we can fetch the user_id for notification
-      });
-      
-      if (!request || request.status !== 'PENDING') {
-          return res.status(400).json({ message: "Invalid or already processed request." });
+      if (!request) {
+          return res.status(404).json({ message: "Payout request not found." });
       }
 
-      // We wrap this in a Prisma Transaction: Cancel the ticket AND refund the wallet simultaneously
-      await prisma.$transaction([
+      const isRider = request.requester_type === 'RIDER' || Boolean(request.rider_id);
+      const party = isRider ? request.rider : request.restaurant;
+
+      if (!party) {
+          return res.status(404).json({ message: `${isRider ? 'Rider' : 'Restaurant'} profile not found.` });
+      }
+
+      if (!party.momo_number) {
+          return res.status(400).json({ message: `${isRider ? 'Rider' : 'Restaurant'} has no MoMo number configured.` });
+      }
+
+      // 🔒 ATOMIC LOCK: Prevent two admins from paying the same request concurrently
+      const locked = await prisma.payoutRequest.updateMany({
+          where: { id, status: 'PENDING' },
+          data: { status: 'PROCESSING' }
+      });
+
+      if (locked.count === 0) {
+          return res.status(400).json({ message: "Invalid or already processed request." });
+      }
+      lockedByMe = true;
+
+      // 🚀 FIRE REAL MONEY VIA PAWAPAY
+      const refPrefix = isRider ? 'RIDER' : 'VENDOR';
+      const payoutResult = await pawaPayService.initiatePayout(
+          request.amount,
+          party.momo_number,
+          `${refPrefix}_${request.id.substring(0, 8)}`,
+          'Zamdey Payout',
+          party.momo_provider
+      );
+
+      if (!payoutResult.success) {
+          await prisma.payoutRequest.update({
+              where: { id },
+              data: { status: 'PENDING' }
+          });
+          lockedByMe = false;
+          return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+      }
+
+      const [updatedRequest] = await prisma.$transaction([
           prisma.payoutRequest.update({
-              where: { id }, 
-              data: { status: 'CANCELLED', processed_at: new Date() }
+              where: { id },
+              data: {
+                  status: 'COMPLETED',
+                  pawapay_reference: payoutResult.payoutId,
+                  processed_at: new Date()
+              }
           }),
-          prisma.restaurantProfile.update({
-              where: { id: request.restaurant_id },
-              data: { wallet_balance: { increment: request.amount } } // 💰 Refund the money!
+          prisma.transaction.create({
+              data: {
+                  amount: request.amount,
+                  type: 'PAYOUT',
+                  description: `${isRider ? 'Rider' : 'Vendor'} payout approved by Admin`,
+                  restaurant_id: isRider ? null : request.restaurant_id,
+                  rider_id: isRider ? request.rider_id : null,
+                  is_system_money: false
+              }
           })
       ]);
 
-      // 🔔 NOTIFICATION: Alert the Vendor of the Rejection
+      const io = req.app.get('socketio');
+      const roleLower = isRider ? 'rider' : 'restaurant';
+      if (io) {
+          io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', updatedRequest);
+          io.to(`${roleLower}_${party.id}`).emit('payout_updated', updatedRequest);
+      }
+
       await notificationService.sendNotification({
-          userId: request.restaurant.user_id,
-          title: "Payout Rejected ❌",
-          body: `Your withdrawal request for ${request.amount.toLocaleString()} XAF was rejected. The funds have been safely returned to your virtual wallet.`,
+          userId: party.user_id,
+          title: "Payout Approved 💸",
+          body: `Your withdrawal of ${Number(request.amount).toLocaleString()} XAF has been successfully processed and sent to your account!`,
           type: "PAYOUT_UPDATE",
-          io: req.app.get('socketio')
+          targetId: request.id,
+          io: io
       });
 
-      res.json({ success: true, message: 'Payout rejected. Funds have been refunded to the vendor\'s virtual wallet.' });
-  } catch (error) { 
-      console.error("Failed to reject vendor payout:", error);
-      res.status(500).json({ message: "Failed to reject vendor payout" }); 
+      res.json({
+          success: true,
+          message: `${isRider ? 'Rider' : 'Vendor'} payout marked as completed and money sent.`,
+          request: updatedRequest
+      });
+  } catch (error) {
+      if (lockedByMe) {
+          await prisma.payoutRequest.updateMany({
+              where: { id, status: 'PROCESSING' },
+              data: { status: 'PENDING' }
+          }).catch(() => {});
+      }
+      console.error("Failed to approve payout:", error);
+      res.status(500).json({ message: "Failed to approve payout" });
+  }
+};
+
+// 🛑 GENERALIZED REJECT & REFUND PAYOUT (Handles both RESTAURANT and RIDER)
+exports.rejectVendorPayout = async (req, res) => {
+  try {
+      const { id } = req.params;
+
+      const request = await prisma.payoutRequest.findUnique({
+          where: { id },
+          include: { restaurant: true, rider: true }
+      });
+
+      if (!request) {
+          return res.status(404).json({ message: "Payout request not found." });
+      }
+
+      const isRider = request.requester_type === 'RIDER' || Boolean(request.rider_id);
+      const party = isRider ? request.rider : request.restaurant;
+
+      const cancelledRequest = await prisma.$transaction(async (tx) => {
+          const cancelled = await tx.payoutRequest.updateMany({
+              where: { id, status: 'PENDING' },
+              data: { status: 'CANCELLED', processed_at: new Date() }
+          });
+
+          if (cancelled.count === 0) {
+              throw new Error('ALREADY_PROCESSED');
+          }
+
+          if (isRider && request.rider_id) {
+              await tx.riderProfile.update({
+                  where: { id: request.rider_id },
+                  data: { wallet_balance: { increment: request.amount } }
+              });
+          } else if (request.restaurant_id) {
+              await tx.restaurantProfile.update({
+                  where: { id: request.restaurant_id },
+                  data: { wallet_balance: { increment: request.amount } }
+              });
+          }
+
+          return tx.payoutRequest.findUnique({ where: { id } });
+      });
+
+      const io = req.app.get('socketio');
+      if (party) {
+          const roleLower = isRider ? 'rider' : 'restaurant';
+          if (io) {
+              io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', cancelledRequest);
+              io.to(`${roleLower}_${party.id}`).emit('payout_updated', cancelledRequest);
+          }
+
+          await notificationService.sendNotification({
+              userId: party.user_id,
+              title: "Payout Rejected ❌",
+              body: `Your withdrawal request for ${Number(request.amount).toLocaleString()} XAF was rejected. The funds have been safely returned to your virtual wallet.`,
+              type: "PAYOUT_UPDATE",
+              targetId: request.id,
+              io: io
+          });
+      }
+
+      res.json({
+          success: true,
+          message: `Payout rejected. Funds have been refunded to the ${isRider ? 'rider' : 'vendor'}'s virtual wallet.`,
+          request: cancelledRequest
+      });
+  } catch (error) {
+      if (error.message === 'ALREADY_PROCESSED') {
+          return res.status(400).json({ message: "Invalid or already processed request." });
+      }
+      console.error("Failed to reject payout:", error);
+      res.status(500).json({ message: "Failed to reject payout" });
   }
 };
 
 exports.withdrawPlatformFunds = async (req, res) => {
     try {
-        res.json({ success: true, message: "Platform Net successfully requested for withdrawal to corporate account." });
-    } catch (error) { res.status(500).json({ message: "Withdrawal failed" }); }
+        const { amount, phone_number, momo_number, momo_provider, description } = req.body;
+        const reqAmount = Math.round(parseFloat(amount));
+
+        if (!Number.isFinite(reqAmount) || reqAmount < 500) {
+            return res.status(400).json({ message: "Minimum platform withdrawal is 500 XAF." });
+        }
+
+        const targetPhone = momo_number || phone_number || process.env.PLATFORM_MOMO_NUMBER;
+        if (!targetPhone) {
+            return res.status(400).json({ message: "Target MoMo phone number is required." });
+        }
+
+        const [earned, withdrawn] = await Promise.all([
+            prisma.order.aggregate({
+                where: { status: 'DELIVERED' },
+                _sum: { platform_profit: true }
+            }),
+            prisma.transaction.aggregate({
+                where: { is_system_money: true, type: 'PAYOUT' },
+                _sum: { amount: true }
+            })
+        ]);
+
+        const availableBalance = Math.floor((earned._sum.platform_profit || 0) - (withdrawn._sum.amount || 0));
+        if (reqAmount > availableBalance) {
+            return res.status(400).json({
+                message: `Insufficient platform net balance. Available: ${Math.max(0, availableBalance)} XAF`
+            });
+        }
+
+        const payoutResult = await pawaPayService.initiatePayout(
+            reqAmount,
+            targetPhone,
+            `PLAT_${Date.now()}`,
+            description || 'Zamdey Platform Pay',
+            momo_provider || process.env.PLATFORM_MOMO_PROVIDER || null
+        );
+
+        if (!payoutResult.success) {
+            return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+        }
+
+        const txRecord = await prisma.transaction.create({
+            data: {
+                amount: reqAmount,
+                type: 'PAYOUT',
+                description: `Platform net withdrawal (PawaPay: ${payoutResult.payoutId})`,
+                is_system_money: true
+            }
+        });
+
+        res.json({
+            success: true,
+            message: "Platform net funds transferred via PawaPay.",
+            payoutId: payoutResult.payoutId,
+            transaction: txRecord,
+            remaining_balance: Math.max(0, availableBalance - reqAmount)
+        });
+    } catch (error) {
+        console.error("Platform Withdrawal Error:", error);
+        res.status(500).json({ message: "Platform withdrawal failed" });
+    }
 };
 
 // ==========================================
@@ -569,18 +1056,17 @@ exports.updatePlatformSettings = async (req, res) => {
     const { support_phone, support_whatsapp } = req.body;
     const settings = await prisma.platformSettings.findFirst();
 
-    if (settings) {
-      const updated = await prisma.platformSettings.update({
-        where: { id: settings.id },
-        data: { support_phone, support_whatsapp }
-      });
-      res.json(updated);
-    } else {
-      const created = await prisma.platformSettings.create({
-        data: { support_phone, support_whatsapp }
-      });
-      res.json(created);
-    }
+    const saved = settings
+      ? await prisma.platformSettings.update({
+          where: { id: settings.id },
+          data: { support_phone, support_whatsapp }
+        })
+      : await prisma.platformSettings.create({
+          data: { support_phone, support_whatsapp }
+        });
+
+    req.app.get('socketio')?.emit('platform_settings_updated', saved);
+    res.json(saved);
   } catch (error) {
     console.error("Update Settings Error:", error);
     res.status(500).json({ message: "Failed to update settings" });
