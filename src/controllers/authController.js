@@ -141,7 +141,11 @@ const register = async (req, res) => {
 
         customer_profile: resolvedRole === 'CUSTOMER' ? { create: {} } : undefined
       },
-      include: { restaurant_profile: true, rider_profile: true, customer_profile: true }
+      include: {
+        restaurant_profile: resolvedRole === 'RESTAURANT',
+        rider_profile: resolvedRole === 'RIDER',
+        customer_profile: resolvedRole === 'CUSTOMER'
+      }
     }));
 
     if (user.role === 'RESTAURANT' || user.role === 'RIDER') {

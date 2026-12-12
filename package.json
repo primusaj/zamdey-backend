@@ -6,8 +6,7 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node -e \"if(process.env.DATABASE_URL){require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\" && node src/app.js",
     "dev": "nodemon src/app.js",
-    "build": "prisma generate && node -e \"if(process.env.DATABASE_URL){require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\"",
-    "db:reset-admin": "node prisma/resetAndSeedAdmin.js"
+    "build": "prisma generate && node -e \"if(process.env.DATABASE_URL){require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\""
   },
   "keywords": [],
   "author": "",
