@@ -4,6 +4,7 @@ const cors = require('cors');
 const http = require('http'); 
 const { Server } = require('socket.io'); 
 const path = require('path'); 
+const { ensureSchema } = require('./utils/ensureSchema');
 
 // Import Routes
 const authRoutes = require('./routes/authRoutes');
@@ -19,6 +20,11 @@ const contentRoutes = require('./routes/contentRoutes'); // 🖼️ IMPORT CONTE
 const supportRoutes = require('./routes/supportRoutes');
 
 dotenv.config();
+
+let schemaReadyPromise = ensureSchema().catch((err) => {
+  console.error('⚠️ Startup schema sync warning:', err.message);
+  return false;
+});
 
 const app = express();
 const server = http.createServer(app); 
@@ -93,6 +99,20 @@ app.use('/api/payments/pawapay/webhook', express.raw({ type: 'application/json' 
 // GLOBAL PARSERS
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+// 🔄 ENSURE RUNTIME SCHEMA SYNC BEFORE API REQUESTS
+app.use('/api', async (req, res, next) => {
+  try {
+    const ok = await schemaReadyPromise;
+    if (!ok) {
+      schemaReadyPromise = ensureSchema().catch(() => false);
+      await schemaReadyPromise;
+    }
+  } catch (err) {
+    console.error('⚠️ Request schema check failed:', err.message);
+  }
+  next();
+});
 
 // --- MOUNT ROUTES ---
 app.use('/api/auth', authRoutes);

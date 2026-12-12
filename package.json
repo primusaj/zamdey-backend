@@ -4,7 +4,7 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node -e \"if(process.env.DATABASE_URL){try{require.resolve('prisma')}catch{process.exit(0)};require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\" && node src/app.js",
+    "start": "node -e \"if(process.env.DATABASE_URL){require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\" && node src/app.js",
     "dev": "nodemon src/app.js",
     "build": "prisma generate && node -e \"if(process.env.DATABASE_URL){require('child_process').execSync('npx prisma db push',{stdio:'inherit'})}\""
   },
@@ -25,11 +25,11 @@
     "morgan": "^1.10.1",
     "multer": "^2.2.0",
     "pg": "^8.16.3",
+    "prisma": "^6.19.1",
     "socket.io": "^4.8.3",
     "uuid": "^9.0.0"
   },
   "devDependencies": {
-    "nodemon": "^3.1.11",
-    "prisma": "^6.19.1"
+    "nodemon": "^3.1.11"
   }
 }

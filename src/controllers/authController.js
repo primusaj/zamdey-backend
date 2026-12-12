@@ -1,19 +1,31 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../utils/prisma');
+const { ensureSchema } = require('../utils/ensureSchema');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
 // 🚨 INJECTED FOR ADMIN ALERTS
 const notificationService = require('../services/notificationService'); 
 
+const isMissingSchemaError = (error) =>
+  error?.code === 'P2022' ||
+  error?.code === 'P2021' ||
+  /does not exist in the current database/i.test(error?.message || '');
+
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 const withRetry = async (fn, retries = 3) => {
+  let schemaSynced = false;
   for (let i = 0; i < retries; i++) {
-    try { return await fn(); } 
+    try { return await fn(); }
     catch (error) {
-      if (i === retries - 1) throw error; 
+      if (isMissingSchemaError(error) && !schemaSynced) {
+        schemaSynced = true;
+        console.log('🛠️ Missing database column/table detected. Syncing schema...');
+        const synced = await ensureSchema({ force: true });
+        if (synced) continue;
+      }
+      if (i === retries - 1 || String(error?.code || '').startsWith('P2')) throw error;
       console.log(`⚠️ Database busy. Retrying... (${i + 1}/${retries})`);
-      await wait(3000); 
+      await wait(3000);
     }
   }
 };
@@ -269,7 +281,9 @@ const login = async (req, res) => {
 const getProfile = async (req, res) => {
     try {
         const userId = req.user.id || req.user.userId;
-        const user = await prisma.user.findUnique({ where: { id: userId }, include: { customer_profile: true } });
+        const user = await withRetry(() =>
+            prisma.user.findUnique({ where: { id: userId }, include: { customer_profile: true } })
+        );
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
         const addresses = parseSavedAddresses(user.customer_profile?.saved_addresses);
@@ -298,12 +312,12 @@ const updateProfile = async (req, res) => {
         const normalizedEmail = typeof email === 'string' && email.trim() ? normalizeEmail(email) : undefined;
 
         if (normalizedEmail) {
-            const conflictingUser = await prisma.user.findFirst({
+            const conflictingUser = await withRetry(() => prisma.user.findFirst({
                 where: {
                     email: { equals: normalizedEmail, mode: 'insensitive' },
                     NOT: { id: userId }
                 }
-            });
+            }));
             if (conflictingUser) {
                 return res.status(400).json({ success: false, message: 'Email is already in use by another account' });
             }
@@ -314,9 +328,11 @@ const updateProfile = async (req, res) => {
         if (normalizedEmail !== undefined) userData.email = normalizedEmail;
         if (phone !== undefined) userData.phone = phone;
 
-        const updatedUser = Object.keys(userData).length > 0
-            ? await prisma.user.update({ where: { id: userId }, data: userData, include: { customer_profile: true } })
-            : await prisma.user.findUnique({ where: { id: userId }, include: { customer_profile: true } });
+        const updatedUser = await withRetry(() =>
+            Object.keys(userData).length > 0
+                ? prisma.user.update({ where: { id: userId }, data: userData, include: { customer_profile: true } })
+                : prisma.user.findUnique({ where: { id: userId }, include: { customer_profile: true } })
+        );
 
         if (!updatedUser) {
             return res.status(404).json({ success: false, message: 'User not found' });
@@ -330,18 +346,18 @@ const updateProfile = async (req, res) => {
                 : JSON.stringify(Array.isArray(addresses) ? addresses : []);
 
             const existingCustomer = updatedUser.customer_profile
-                || await prisma.customerProfile.findUnique({ where: { user_id: userId } });
+                || await withRetry(() => prisma.customerProfile.findUnique({ where: { user_id: userId } }));
 
             if (existingCustomer) {
-                const updatedProfile = await prisma.customerProfile.update({
+                const updatedProfile = await withRetry(() => prisma.customerProfile.update({
                     where: { id: existingCustomer.id },
                     data: { saved_addresses: serializedAddresses }
-                });
+                }));
                 savedAddressesRaw = updatedProfile.saved_addresses;
             } else if (updatedUser.role === 'CUSTOMER') {
-                const createdProfile = await prisma.customerProfile.create({
+                const createdProfile = await withRetry(() => prisma.customerProfile.create({
                     data: { user_id: userId, saved_addresses: serializedAddresses }
-                });
+                }));
                 savedAddressesRaw = createdProfile.saved_addresses;
             }
         }
