@@ -35,6 +35,16 @@ const DDL_STATEMENTS = [
       ON DELETE CASCADE ON UPDATE CASCADE;
     END IF;
   END $$;`,
+  `UPDATE "PayoutRequest" SET "pawapay_reference" = NULL WHERE "pawapay_reference" = '';`,
+  `WITH ranked AS (
+    SELECT "id", ROW_NUMBER() OVER (PARTITION BY "pawapay_reference" ORDER BY "created_at" DESC) AS rn
+    FROM "PayoutRequest"
+    WHERE "pawapay_reference" IS NOT NULL
+  )
+  UPDATE "PayoutRequest" p
+  SET "pawapay_reference" = NULL
+  FROM ranked r
+  WHERE p."id" = r."id" AND r.rn > 1;`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "PayoutRequest_pawapay_reference_key" ON "PayoutRequest"("pawapay_reference");`,
   `CREATE TABLE IF NOT EXISTS "SupportTicket" (
     "id" TEXT NOT NULL,

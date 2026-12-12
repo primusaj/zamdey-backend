@@ -7,13 +7,27 @@ const notificationService = require('../services/notificationService');
 
 // GET /api/support - Public support contacts & platform settings
 router.get('/', async (req, res) => {
+  const defaultContacts = {
+    support_phone: '+237670000000',
+    support_whatsapp: '237670000000'
+  };
+
+  if (!process.env.DATABASE_URL) {
+    return res.json({
+      success: true,
+      support_phone: defaultContacts.support_phone,
+      support_whatsapp: defaultContacts.support_whatsapp,
+      contacts: {
+        phone: defaultContacts.support_phone,
+        whatsapp: defaultContacts.support_whatsapp
+      }
+    });
+  }
+
   try {
     let settings = await prisma.platformSettings.findFirst();
     if (!settings) {
-      settings = {
-        support_phone: '+237670000000',
-        support_whatsapp: '237670000000'
-      };
+      settings = defaultContacts;
     }
 
     res.json({

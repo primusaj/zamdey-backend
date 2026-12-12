@@ -413,13 +413,18 @@ const deleteAccount = async (req, res) => {
 // 4. PLATFORM SUPPORT SETTINGS
 // ==========================================
 const getSupportInfo = async (req, res) => {
+    const defaultContacts = { phone: "+237670000000", whatsapp: "237670000000" };
+    if (!process.env.DATABASE_URL) {
+        return res.json({ success: true, contacts: defaultContacts });
+    }
+
     try {
         const settings = await prisma.platformSettings.findFirst();
-        
+
         const supportContacts = settings ? {
             phone: settings.support_phone,
             whatsapp: settings.support_whatsapp
-        } : { phone: "+237670000000", whatsapp: "237670000000" };
+        } : defaultContacts;
 
         res.json({ success: true, contacts: supportContacts });
     } catch (error) {

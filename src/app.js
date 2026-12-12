@@ -100,8 +100,40 @@ app.use('/api/payments/pawapay/webhook', express.raw({ type: 'application/json' 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
+// 🩺 ROOT & HEALTH CHECK ROUTES
+app.get('/', (req, res) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    service: 'zamdey-backend',
+    databaseConfigured: Boolean(process.env.DATABASE_URL)
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    service: 'zamdey-backend',
+    databaseConfigured: Boolean(process.env.DATABASE_URL)
+  });
+});
+
 // 🔄 ENSURE RUNTIME SCHEMA SYNC BEFORE API REQUESTS
 app.use('/api', async (req, res, next) => {
+  if (!process.env.DATABASE_URL) {
+    const isPublicSupportGet =
+      req.method === 'GET' &&
+      (req.path === '/support' || req.path === '/auth/support');
+    if (isPublicSupportGet) {
+      return next();
+    }
+    return res.status(503).json({
+      success: false,
+      message: 'Database is not configured. Please set the DATABASE_URL environment variable.'
+    });
+  }
+
   try {
     const ok = await schemaReadyPromise;
     if (!ok) {
