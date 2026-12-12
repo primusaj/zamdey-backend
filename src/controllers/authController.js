@@ -225,22 +225,28 @@ const login = async (req, res) => {
 
     let user = await withRetry(() => prisma.user.findUnique({
         where: { email },
-        include: { restaurant_profile: true, rider_profile: true, admin_profile: true, customer_profile: true }
+        include: { restaurant_profile: true, rider_profile: true, admin_profile: true }
     }));
 
     if (!user) {
       user = await withRetry(() => prisma.user.findFirst({
           where: { email: { equals: trimmedEmail, mode: 'insensitive' } },
-          include: { restaurant_profile: true, rider_profile: true, admin_profile: true, customer_profile: true }
+          include: { restaurant_profile: true, rider_profile: true, admin_profile: true }
       }));
     }
 
     if (user && (await bcrypt.compare(password, user.password_hash))) {
-      let profileId = null; let accountStatus = 'ACTIVE'; let commissionRate = 0;
+      let profileId = null; let accountStatus = 'ACTIVE'; let commissionRate = 0; let addresses = [];
 
       if (user.role === 'RIDER') { profileId = user.rider_profile?.id; accountStatus = user.rider_profile?.account_status; commissionRate = user.rider_profile?.delivery_commission_rate; }
       else if (user.role === 'RESTAURANT') { profileId = user.restaurant_profile?.id; accountStatus = user.restaurant_profile?.account_status; commissionRate = user.restaurant_profile?.food_commission_rate; }
-      else if (user.role === 'CUSTOMER') { profileId = user.customer_profile?.id; }
+      else if (user.role === 'CUSTOMER') {
+          const customerProfile = await withRetry(() =>
+              prisma.customerProfile.findUnique({ where: { user_id: user.id } })
+          );
+          profileId = customerProfile?.id || null;
+          addresses = parseSavedAddresses(customerProfile?.saved_addresses);
+      }
       else if (user.role === 'ADMIN') { profileId = user.admin_profile?.id; }
 
       if (accountStatus === 'SUSPENDED') return res.status(403).json({ message: "Your account has been suspended. Contact Support." });
@@ -252,8 +258,6 @@ const login = async (req, res) => {
               data: { push_token }
           });
       }
-
-      const addresses = parseSavedAddresses(user.customer_profile?.saved_addresses);
 
       res.json({
           id: user.id,
@@ -282,11 +286,18 @@ const getProfile = async (req, res) => {
     try {
         const userId = req.user.id || req.user.userId;
         const user = await withRetry(() =>
-            prisma.user.findUnique({ where: { id: userId }, include: { customer_profile: true } })
+            prisma.user.findUnique({ where: { id: userId } })
         );
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-        const addresses = parseSavedAddresses(user.customer_profile?.saved_addresses);
+        let addresses = [];
+        if (user.role === 'CUSTOMER') {
+            const customerProfile = await withRetry(() =>
+                prisma.customerProfile.findUnique({ where: { user_id: userId } })
+            );
+            addresses = parseSavedAddresses(customerProfile?.saved_addresses);
+        }
+
         res.json({
             success: true,
             user: {

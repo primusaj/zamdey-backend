@@ -1,4 +1,5 @@
 const prisma = require('./prisma');
+const bcrypt = require('bcryptjs');
 
 let hasSucceeded = false;
 let inFlightPromise = null;
@@ -60,6 +61,44 @@ const DDL_STATEMENTS = [
   END $$;`
 ];
 
+const ensureDefaultAdmin = async () => {
+  try {
+    const adminCount = await prisma.user.count({ where: { role: 'ADMIN' } });
+    if (adminCount > 0) return;
+
+    const hashedPassword = await bcrypt.hash('admin123', 10);
+    const existing = await prisma.user.findUnique({
+      where: { email: 'admin@zamdey.com' },
+      include: { admin_profile: true }
+    });
+
+    if (existing) {
+      await prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          role: 'ADMIN',
+          password_hash: hashedPassword,
+          admin_profile: existing.admin_profile ? undefined : { create: {} }
+        }
+      });
+    } else {
+      await prisma.user.create({
+        data: {
+          full_name: 'Fleet Commander',
+          email: 'admin@zamdey.com',
+          password_hash: hashedPassword,
+          phone: '+237600000000',
+          role: 'ADMIN',
+          admin_profile: { create: {} }
+        }
+      });
+    }
+    console.log('✅ Default Master Admin ensured (admin@zamdey.com)');
+  } catch (err) {
+    console.error('⚠️ Default admin check warning:', err.message);
+  }
+};
+
 const ensureSchema = async ({ force = false } = {}) => {
   if (!process.env.DATABASE_URL) {
     return false;
@@ -84,6 +123,8 @@ const ensureSchema = async ({ force = false } = {}) => {
       }
     }
 
+    await ensureDefaultAdmin();
+
     if (!hadError) {
       hasSucceeded = true;
     }
@@ -97,4 +138,4 @@ const ensureSchema = async ({ force = false } = {}) => {
   }
 };
 
-module.exports = { ensureSchema };
+module.exports = { ensureSchema, ensureDefaultAdmin };
