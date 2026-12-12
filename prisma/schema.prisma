@@ -100,6 +100,7 @@ model User {
   rider_profile       RiderProfile?
   customer_profile    CustomerProfile?
   notifications       Notification[]     // 🔔 NEW: Link to user's notification history
+  support_tickets     SupportTicket[]
     
   created_at    DateTime @default(now())
   updated_at    DateTime @updatedAt
@@ -198,9 +199,10 @@ model CustomerProfile {
   user_id               String    @unique
   user                  User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
   
-  // 💳 Saved Checkout Credentials
+  // 💳 Saved Checkout Credentials & Addresses
   default_momo_number   String?
   default_momo_provider String?   // "MTN" or "ORANGE"
+  saved_addresses       String?   @db.Text
     
   orders                Order[]
   addresses             Address[]
@@ -411,4 +413,29 @@ model Notification {
   
   is_read     Boolean          @default(false)
   created_at  DateTime         @default(now())
+}
+
+// ==========================================
+// 7. 🎫 SUPPORT TICKETS
+// ==========================================
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+model SupportTicket {
+  id         String              @id @default(uuid())
+  user_id    String?
+  user       User?               @relation(fields: [user_id], references: [id], onDelete: SetNull)
+  name       String?
+  email      String?
+  phone      String?
+  subject    String              @default("General Help")
+  message    String              @db.Text
+  status     SupportTicketStatus @default(OPEN)
+  created_at DateTime            @default(now())
+  updated_at DateTime            @updatedAt
 }

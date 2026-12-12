@@ -168,3 +168,42 @@ exports.initiatePayout = async (
         return { success: false, error: error.response?.data?.failureReason?.failureMessage || error.message };
     }
 };
+
+// ==========================================
+// 3. STATUS CHECK (Poll PawaPay Deposit Status)
+// ==========================================
+exports.checkDepositStatus = async (depositId) => {
+    if (!depositId) {
+        return { success: false, error: 'Missing depositId' };
+    }
+
+    if (!CONFIG.token) {
+        return { success: false, error: 'PawaPay token is not configured' };
+    }
+
+    try {
+        const response = await axios.get(
+            `${CONFIG.baseUrl}/deposits/${encodeURIComponent(depositId)}`,
+            {
+                headers: {
+                    'Authorization': `Bearer ${CONFIG.token}`
+                }
+            }
+        );
+
+        const record = Array.isArray(response.data) ? response.data[0] : response.data;
+        const status = record?.status ? String(record.status).toUpperCase() : null;
+
+        return {
+            success: Boolean(status),
+            status,
+            record
+        };
+    } catch (error) {
+        console.error("❌ PawaPay Deposit Status Error:", error.response?.data || error.message);
+        return {
+            success: false,
+            error: error.response?.data?.failureReason?.failureMessage || error.message
+        };
+    }
+};

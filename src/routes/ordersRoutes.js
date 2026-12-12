@@ -52,6 +52,7 @@ const safe = (fnName) => {
 // ==========================================
 router.post('/', optionalAuth, safe('createOrder'));
 router.post('/preview', safe('getOrderPreview'));
+router.get('/lookup/:ref', safe('lookupOrder'));
 
 // ==========================================
 // 🔒 5. STRICTLY PROTECTED ROUTES
@@ -64,7 +65,7 @@ router.get('/', strictAuth, safe('getOrders'));
 // ==========================================
 router.get('/:id/track', safe('trackOrder'));
 router.patch('/:id/status', strictAuth, safe('updateStatus')); 
-router.put('/:id/assign-user', safe('assignUserToOrder'));
+router.put('/:id/assign-user', strictAuth, safe('assignUserToOrder'));
 
 // 🚀 OPERATION FLEETPULSE ROUTES 🚀
 // 1. Rider clicks "Accept Mission"

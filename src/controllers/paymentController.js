@@ -36,8 +36,110 @@ exports.initiatePayment = async (req, res) => {
     }
 };
 
+const lockOrderEscrow = async (existingOrder, io) => {
+    if (!existingOrder || existingOrder.payment_status !== 'PENDING') return null;
+
+    const generatedOtp = existingOrder.delivery_otp || Math.floor(1000 + Math.random() * 9000).toString();
+
+    const claimed = await prisma.order.updateMany({
+        where: { id: existingOrder.id, payment_status: 'PENDING' },
+        data: {
+            payment_status: 'IN_ESCROW',
+            status: 'PENDING',
+            delivery_otp: generatedOtp
+        }
+    });
+
+    if (claimed.count === 0) return null;
+
+    const updatedOrder = await prisma.order.findUnique({ where: { id: existingOrder.id } });
+    if (!updatedOrder) return null;
+
+    console.log(`✅ Escrow Locked. Order PENDING. OTP preserved/generated: ${updatedOrder.delivery_otp}`);
+
+    if (io) {
+        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', {
+            orderId: updatedOrder.id,
+            message: "NEW PAID ORDER! Review and Accept!"
+        });
+
+        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', {
+            orderId: updatedOrder.id,
+            message: "NEW PAID ORDER! Review and Accept!"
+        });
+    }
+
+    const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
+    for (const admin of admins) {
+        await notificationService.sendNotification({
+            userId: admin.id,
+            title: "🛒 New Paid Order",
+            body: `Order #${updatedOrder.ticket_number} has been paid and sent to the kitchen.`,
+            type: "SYSTEM_ALERT",
+            io: io
+        });
+    }
+
+    return updatedOrder;
+};
+
+const markOrderPaymentFailed = async (depositId) => {
+    await prisma.order.updateMany({
+        where: { pawapay_reference: depositId, payment_status: 'PENDING' },
+        data: {
+            payment_status: 'FAILED',
+            status: 'CANCELLED'
+        }
+    });
+    console.log(`❌ Payment Failed. Order Cancelled.`);
+};
+
 // ==========================================
-// 2. THE WEBHOOK CATCHER (Called by PawaPay)
+// 2. CHECK PAYMENT STATUS (Polled by Customer App)
+// ==========================================
+exports.getPaymentStatus = async (req, res) => {
+    try {
+        const { depositId } = req.params;
+        if (!depositId) {
+            return res.status(400).json({ success: false, message: 'Deposit ID is required' });
+        }
+
+        let order = await prisma.order.findUnique({
+            where: { pawapay_reference: depositId }
+        });
+
+        if (!order) {
+            return res.status(404).json({ success: false, message: 'Payment record not found' });
+        }
+
+        if (order.payment_status === 'PENDING') {
+            const remote = await pawaPayService.checkDepositStatus(depositId);
+            if (remote.success && remote.status === 'COMPLETED') {
+                const locked = await lockOrderEscrow(order, req.app?.get('socketio'));
+                order = locked || await prisma.order.findUnique({ where: { id: order.id } });
+            } else if (remote.success && (remote.status === 'FAILED' || remote.status === 'REJECTED')) {
+                await markOrderPaymentFailed(depositId);
+                order = await prisma.order.findUnique({ where: { id: order.id } });
+            }
+        }
+
+        res.json({
+            success: true,
+            depositId,
+            orderId: order.id,
+            ticket_number: order.ticket_number,
+            order_status: order.status,
+            payment_status: order.payment_status,
+            status: order.payment_status
+        });
+    } catch (error) {
+        console.error("Payment Status Check Error:", error);
+        res.status(500).json({ success: false, error: "Failed to check payment status" });
+    }
+};
+
+// ==========================================
+// 3. THE WEBHOOK CATCHER (Called by PawaPay)
 // ==========================================
 exports.pawapayWebhook = async (req, res) => {
     try {
@@ -60,52 +162,9 @@ exports.pawapayWebhook = async (req, res) => {
                     where: { pawapay_reference: depositId }
                 });
 
-                if (existingOrder && existingOrder.payment_status === 'PENDING') {
-                    const generatedOtp = Math.floor(1000 + Math.random() * 9000).toString();
-
-                    const updatedOrder = await prisma.order.update({
-                        where: { pawapay_reference: depositId },
-                        data: {
-                            payment_status: 'IN_ESCROW',
-                            status: 'PENDING',
-                            delivery_otp: generatedOtp
-                        }
-                    });
-
-                    console.log(`✅ Escrow Locked. Order PENDING. OTP generated: ${generatedOtp}`);
-
-                    if (io) {
-                        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', {
-                            orderId: updatedOrder.id,
-                            message: "NEW PAID ORDER! Review and Accept!"
-                        });
-
-                        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', {
-                            orderId: updatedOrder.id,
-                            message: "NEW PAID ORDER! Review and Accept!"
-                        });
-                    }
-
-                    const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
-                    for (const admin of admins) {
-                        await notificationService.sendNotification({
-                            userId: admin.id,
-                            title: "🛒 New Paid Order",
-                            body: `Order #${updatedOrder.ticket_number} has been paid and sent to the kitchen.`,
-                            type: "SYSTEM_ALERT",
-                            io: io
-                        });
-                    }
-                }
+                await lockOrderEscrow(existingOrder, io);
             } else if (status === 'FAILED') {
-                await prisma.order.updateMany({
-                    where: { pawapay_reference: depositId, payment_status: 'PENDING' },
-                    data: {
-                        payment_status: 'FAILED',
-                        status: 'CANCELLED'
-                    }
-                });
-                console.log(`❌ Payment Failed. Order Cancelled.`);
+                await markOrderPaymentFailed(depositId);
             }
         }
 

@@ -23,26 +23,37 @@ const calculateDeliveryFee = async (restaurantId, userZoneId) => {
     }
 };
 
+const isPickupOrder = (deliveryMode, deliveryAddress) => {
+    if (typeof deliveryMode === 'string' && deliveryMode.trim().toLowerCase() === 'pickup') return true;
+    if (typeof deliveryAddress === 'string' && deliveryAddress.trim().toUpperCase() === 'PICKUP') return true;
+    return false;
+};
+
 // ==========================================
 // 1. CUSTOMER: CHECKOUT
 // ==========================================
 const getOrderPreview = async (req, res) => {
     try {
-        const { restaurant_id, items, user_zone_id } = req.body;
-        if (!restaurant_id || !user_zone_id || !items) return res.status(400).json({ error: "Missing required fields" });
+        const { restaurant_id, items, user_zone_id, delivery_mode, delivery_address } = req.body;
+        const pickup = isPickupOrder(delivery_mode, delivery_address);
 
-        const deliveryFee = await calculateDeliveryFee(restaurant_id, user_zone_id);
+        if (!restaurant_id || !Array.isArray(items) || (!pickup && !user_zone_id)) {
+            return res.status(400).json({ error: "Missing required fields" });
+        }
+
+        const deliveryFee = pickup ? 0 : await calculateDeliveryFee(restaurant_id, user_zone_id);
         let foodTotal = 0;
-        
+
         items.forEach(item => {
             foodTotal += parseFloat(item.price || item.price_at_time || 0) * parseInt(item.quantity || 1);
         });
 
-        res.json({ 
-            success: true, 
-            delivery_fee: deliveryFee, 
-            food_total: foodTotal, 
-            total_amount: foodTotal + deliveryFee 
+        res.json({
+            success: true,
+            delivery_mode: pickup ? 'pickup' : 'delivery',
+            delivery_fee: deliveryFee,
+            food_total: foodTotal,
+            total_amount: foodTotal + deliveryFee
         });
     } catch (error) {
         console.error("Preview Error:", error);
@@ -52,23 +63,28 @@ const getOrderPreview = async (req, res) => {
 
 const createOrder = async (req, res) => {
   try {
-    const { restaurant_id, items, delivery_address, customer_phone, customer_name, user_zone_id } = req.body;
+    const { restaurant_id, items, delivery_address, delivery_mode, customer_phone, customer_name, user_zone_id } = req.body;
+    const pickup = isPickupOrder(delivery_mode, delivery_address);
 
-    if (!restaurant_id || !user_zone_id || !customer_phone) return res.status(400).json({ error: "Missing required fields" });
+    if (!restaurant_id || !customer_phone || !Array.isArray(items) || items.length === 0 || (!pickup && !user_zone_id)) {
+        return res.status(400).json({ error: "Missing required fields" });
+    }
 
-    const deliveryFee = await calculateDeliveryFee(restaurant_id, user_zone_id);
+    const deliveryFee = pickup ? 0 : await calculateDeliveryFee(restaurant_id, user_zone_id);
     let foodTotal = 0;
-    
+
     const orderItemsData = items.map(item => {
-      foodTotal += item.price * item.quantity;
-      return { menu_item_id: item.menu_item_id || item.id, quantity: item.quantity, price_at_time: parseFloat(item.price) };
+      const unitPrice = parseFloat(item.price || item.price_at_time || 0);
+      const qty = parseInt(item.quantity || 1);
+      foodTotal += unitPrice * qty;
+      return { menu_item_id: item.menu_item_id || item.id, quantity: qty, price_at_time: unitPrice };
     });
 
     const totalAmount = foodTotal + deliveryFee;
 
     // We still calculate an estimate here for the UI, but the FINAL math happens at delivery
     const restProfile = await prisma.restaurantProfile.findUnique({ where: { id: restaurant_id } });
-    const vendorCommissionRate = Number(restProfile?.food_commission_rate ?? 20) / 100;
+    const vendorCommissionRate = Number(restProfile?.food_commission_rate ?? 0) / 100;
     const riderCommissionRate = Number(RIDER_COMMISSION_RATE ?? 0.15);
 
     const platformFoodShare = Math.round(foodTotal * vendorCommissionRate);
@@ -85,18 +101,18 @@ const createOrder = async (req, res) => {
 
     const newOrder = await prisma.order.create({
       data: {
-        customer_id: customerId, 
-        restaurant_id, 
-        guest_phone: customer_phone, 
+        customer_id: customerId,
+        restaurant_id,
+        guest_phone: customer_phone,
         guest_name: customer_name || "Guest",
-        total_amount: totalAmount, 
-        delivery_address: delivery_address || "Pickup",
-        status: 'PENDING', 
-        payment_status: 'PENDING', 
+        total_amount: totalAmount,
+        delivery_address: pickup ? "PICKUP" : (delivery_address || "Pickup"),
+        status: 'PENDING',
+        payment_status: 'PENDING',
         delivery_fee: deliveryFee,
-        restaurant_profit: vendorShare, 
-        platform_profit: totalPlatformShare, 
-        rider_profit: riderShare, 
+        restaurant_profit: vendorShare,
+        platform_profit: totalPlatformShare,
+        rider_profit: riderShare,
         delivery_otp: Math.floor(1000 + Math.random() * 9000).toString(),
         items: { create: orderItemsData }
       }
@@ -152,21 +168,82 @@ const getMyOrderHistory = async (req, res) => {
 const assignUserToOrder = async (req, res) => {
     try {
         const { id } = req.params;
-        const { user_id } = req.body;
+        const authUserId = req.user?.id || req.user?.userId;
+        if (!authUserId) return res.status(401).json({ success: false, error: "Authentication required" });
 
-        const customer = await prisma.customerProfile.findUnique({ where: { user_id: user_id } });
-        if (!customer) return res.status(404).json({ error: "Customer not found" });
+        const targetUserId = (req.user?.role === 'ADMIN' && req.body?.user_id) ? req.body.user_id : authUserId;
+        const customer = await prisma.customerProfile.findUnique({ where: { user_id: targetUserId } });
+        if (!customer) return res.status(404).json({ success: false, error: "Customer not found" });
 
-        const updated = await prisma.order.update({
-            where: { id },
+        const existingOrder = await prisma.order.findUnique({ where: { id } });
+        if (!existingOrder) return res.status(404).json({ success: false, error: "Order not found" });
+
+        if (existingOrder.customer_id) {
+            if (existingOrder.customer_id === customer.id) {
+                return res.json({ success: true, order: existingOrder });
+            }
+            return res.status(409).json({ success: false, error: "Order is already linked to another customer account" });
+        }
+
+        const claimed = await prisma.order.updateMany({
+            where: { id, customer_id: null },
             data: { customer_id: customer.id }
         });
 
+        if (claimed.count === 0) {
+            return res.status(409).json({ success: false, error: "Order is already linked to another customer account" });
+        }
+
+        const updated = await prisma.order.findUnique({ where: { id } });
         res.json({ success: true, order: updated });
     } catch (error) {
         console.error("Assign User Error:", error);
         res.status(500).json({ error: "Failed to link order to user" });
     }
+};
+
+const formatTrackedOrder = (order) => {
+    let currentStep = 1;
+    let statusLabel = "Order Placed";
+    let showRider = false;
+
+    switch (order.status) {
+        case 'PENDING': currentStep = 1; statusLabel = "Waiting for Confirmation"; break;
+        case 'CONFIRMED': case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
+        case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
+        case 'RIDER_ASSIGNED': case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
+        case 'PICKED_UP': case 'ON_THE_WAY': currentStep = 5; statusLabel = "Rider is on the way to you!"; showRider = true; break;
+        case 'DELIVERED': currentStep = 6; statusLabel = "Delivered. Enjoy your meal!"; showRider = true; break;
+        case 'CANCELLED': currentStep = 0; statusLabel = "Order Cancelled & Refunded"; break;
+        default: currentStep = 0; statusLabel = "Order Cancelled";
+    }
+
+    return {
+        id: order.id,
+        ticket: order.ticket_number,
+        ticket_number: order.ticket_number,
+        status: order.status,
+        payment_status: order.payment_status,
+        total: order.total_amount,
+        delivery_fee: order.delivery_fee,
+        date: new Date(order.created_at).toLocaleString(),
+        currentStep,
+        statusLabel,
+        delivery_address: order.delivery_address,
+        restaurant_location: order.restaurant?.address || null,
+        delivery_otp: order.delivery_otp,
+        rider: (showRider && order.rider) ? {
+            name: order.rider.user.full_name,
+            phone: order.rider.user.phone,
+            plate: order.rider.plate_number || "Motorbike",
+            whatsapp: `https://wa.me/${order.rider.user.phone?.replace(/\D/g, '')}`
+        } : null,
+        restaurant: {
+            name: order.restaurant?.restaurant_name || "Unknown Store",
+            phone: order.restaurant?.phone || null
+        },
+        items: (order.items || []).map(i => `${i.quantity}x ${i.menu_item.name}`)
+    };
 };
 
 const trackOrder = async (req, res) => {
@@ -182,30 +259,50 @@ const trackOrder = async (req, res) => {
 
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
 
-    let currentStep = 1; let statusLabel = "Order Placed"; let showRider = false;
-
-    switch (order.status) {
-        case 'PENDING': currentStep = 1; statusLabel = "Waiting for Confirmation"; break;
-        case 'CONFIRMED': case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
-        case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
-        case 'RIDER_ASSIGNED': case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
-        case 'PICKED_UP': case 'ON_THE_WAY': currentStep = 5; statusLabel = "Rider is on the way to you!"; showRider = true; break;
-        case 'DELIVERED': currentStep = 6; statusLabel = "Delivered. Enjoy your meal!"; showRider = true; break;
-        case 'CANCELLED': currentStep = 0; statusLabel = "Order Cancelled & Refunded"; break;
-        default: currentStep = 0; statusLabel = "Order Cancelled";
-    }
-
     res.json({
         success: true,
-        order: {
-            id: order.id, ticket: order.ticket_number, status: order.status, total: order.total_amount, delivery_fee: order.delivery_fee,
-            date: new Date(order.created_at).toLocaleString(), currentStep, statusLabel, delivery_address: order.delivery_address, restaurant_location: order.restaurant.address, delivery_otp: order.delivery_otp, 
-            rider: (showRider && order.rider) ? { name: order.rider.user.full_name, phone: order.rider.user.phone, plate: order.rider.plate_number || "Motorbike", whatsapp: `https://wa.me/${order.rider.user.phone?.replace(/\D/g, '')}` } : null,
-            restaurant: { name: order.restaurant.restaurant_name, phone: order.restaurant.phone },
-            items: order.items.map(i => `${i.quantity}x ${i.menu_item.name}`)
-        }
+        order: formatTrackedOrder(order)
     });
   } catch (error) { res.status(500).json({ message: "Server Error" }); }
+};
+
+const lookupOrder = async (req, res) => {
+  try {
+    const rawRef = String(req.params.ref || '').trim().replace(/^#/, '');
+    if (!rawRef) {
+      return res.status(400).json({ success: false, message: "Order reference is required" });
+    }
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawRef);
+    const isTicketNumber = /^\d+$/.test(rawRef);
+
+    if (!isUuid && !isTicketNumber) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    const where = isUuid
+      ? { id: rawRef }
+      : { ticket_number: parseInt(rawRef, 10) };
+
+    const order = await prisma.order.findFirst({
+      where,
+      include: {
+        restaurant: { select: { restaurant_name: true, phone: true, address: true } },
+        rider: { include: { user: { select: { full_name: true, phone: true } } } },
+        items: { include: { menu_item: true } }
+      }
+    });
+
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+
+    res.json({
+      success: true,
+      order: formatTrackedOrder(order)
+    });
+  } catch (error) {
+    console.error("Lookup Order Error:", error);
+    res.status(500).json({ success: false, message: "Server Error" });
+  }
 };
 
 // ==========================================
@@ -559,6 +656,7 @@ module.exports = {
     getOrderPreview, 
     createOrder, 
     trackOrder, 
+    lookupOrder,
     getMyOrderHistory, 
     assignUserToOrder, 
     getOrders, 
