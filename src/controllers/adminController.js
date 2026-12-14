@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../utils/prisma');
 const bcrypt = require('bcryptjs');
 const pawaPayService = require('../services/pawaPayService'); // 🚀 INJECTED PAWAPAY SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE

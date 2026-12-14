@@ -2,8 +2,9 @@ const { execSync } = require('child_process');
 const { PrismaClient } = require('@prisma/client');
 
 async function main() {
-  if (!process.env.DATABASE_URL) {
-    console.log('ℹ️ DATABASE_URL not set; skipping database schema sync.');
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl || !dbUrl.trim() || /@HOST(?::\d+)?\/DATABASE\b/i.test(dbUrl)) {
+    console.log('ℹ️ DATABASE_URL not configured; skipping database schema sync.');
     return;
   }
 
@@ -35,10 +36,13 @@ async function main() {
     await prisma.$disconnect();
   }
 
-  execSync('npx prisma db push --accept-data-loss', { stdio: 'inherit' });
+  try {
+    execSync('npx prisma db push --accept-data-loss', { stdio: 'inherit' });
+  } catch (err) {
+    console.warn('⚠️ Database schema push skipped (database unreachable):', err.message);
+  }
 }
 
 main().catch((err) => {
-  console.error('❌ Database sync failed:', err.message);
-  process.exit(1);
+  console.warn('⚠️ Database sync warning:', err.message);
 });

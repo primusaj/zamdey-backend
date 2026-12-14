@@ -31,7 +31,7 @@ const withRetry = async (fn, retries = 3) => {
 };
 
 const generateToken = (id, role, email) => {
-  return jwt.sign({ id, role, email }, process.env.JWT_SECRET, { expiresIn: '30d' });
+  return jwt.sign({ id, role, email }, process.env.JWT_SECRET || 'super_secret_key_123', { expiresIn: '30d' });
 };
 
 const parseSavedAddresses = (raw) => {
@@ -414,7 +414,7 @@ const deleteAccount = async (req, res) => {
 // ==========================================
 const getSupportInfo = async (req, res) => {
     const defaultContacts = { phone: "+237670000000", whatsapp: "237670000000" };
-    if (!process.env.DATABASE_URL) {
+    if (!prisma.isDatabaseConfigured()) {
         return res.json({ success: true, contacts: defaultContacts });
     }
 

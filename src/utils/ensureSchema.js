@@ -71,7 +71,7 @@ const DDL_STATEMENTS = [
 ];
 
 const ensureSchema = async ({ force = false } = {}) => {
-  if (!process.env.DATABASE_URL) {
+  if (!prisma.isDatabaseConfigured || !prisma.isDatabaseConfigured()) {
     return false;
   }
 

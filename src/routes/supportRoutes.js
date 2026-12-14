@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../utils/prisma');
 const { verifyToken, restrictTo, optionalAuth } = require('../middleware/authMiddleware');
 const notificationService = require('../services/notificationService');
 
@@ -12,7 +11,7 @@ router.get('/', async (req, res) => {
     support_whatsapp: '237670000000'
   };
 
-  if (!process.env.DATABASE_URL) {
+  if (!prisma.isDatabaseConfigured()) {
     return res.json({
       success: true,
       support_phone: defaultContacts.support_phone,

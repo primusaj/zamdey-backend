@@ -4,6 +4,7 @@ const cors = require('cors');
 const http = require('http'); 
 const { Server } = require('socket.io'); 
 const path = require('path'); 
+const prisma = require('./utils/prisma');
 const { ensureSchema } = require('./utils/ensureSchema');
 
 // Import Routes
@@ -29,17 +30,23 @@ let schemaReadyPromise = ensureSchema().catch((err) => {
 const app = express();
 const server = http.createServer(app); 
 
+const normalizeOrigin = (origin) =>
+  typeof origin === 'string' ? origin.trim().replace(/\/+$/, '').toLowerCase() : '';
+
 const envOrigins = [
   process.env.FRONTEND_URL,
   process.env.DASHBOARD_URL,
+  process.env.APP_URL,
   ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : [])
 ]
-  .map((o) => (o ? o.trim() : ''))
+  .map(normalizeOrigin)
   .filter(Boolean);
 
 const allowedOrigins = Array.from(new Set([
   'https://zamdey.com',
   'https://www.zamdey.com',
+  'http://zamdey.com',
+  'http://www.zamdey.com',
   'https://admin.zamdey.com',
   'https://vendor.zamdey.com',
   'https://dashboard.zamdey.com',
@@ -53,31 +60,14 @@ const allowedOrigins = Array.from(new Set([
 
 const isOriginAllowed = (origin) => {
   if (!origin) return true;
-  if (allowedOrigins.includes(origin)) return true;
-  if (/^https:\/\/([a-z0-9-]+\.)?zamdey\.com$/i.test(origin)) return true;
+  const normalized = normalizeOrigin(origin);
+  if (allowedOrigins.includes(normalized)) return true;
+  if (/^https?:\/\/([a-z0-9-]+\.)?zamdey\.com$/i.test(normalized)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.run\.app$/i.test(normalized)) return true;
   return false;
 };
 
-// Configure Socket.io with CORS for Next.js dashboards
-const io = new Server(server, {
-  cors: {
-    origin: function (origin, callback) {
-      if (isOriginAllowed(origin)) {
-        callback(null, true);
-      } else {
-        callback(new Error('Not allowed by CORS'));
-      }
-    },
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    credentials: true
-  }
-});
-
-// Make 'io' globally accessible to all controllers
-app.set('socketio', io);
-
-// Middleware
-app.use(cors({
+const corsOptions = {
   origin: function (origin, callback) {
     // Allow requests with no origin (like mobile apps, curl, or Postman)
     if (isOriginAllowed(origin)) {
@@ -86,8 +76,27 @@ app.use(cors({
       callback(new Error('Not allowed by CORS'));
     }
   },
-  credentials: true
-}));
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  credentials: true,
+  optionsSuccessStatus: 204
+};
+
+// Configure Socket.io with CORS for Next.js dashboards
+const io = new Server(server, {
+  cors: {
+    origin: corsOptions.origin,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+    credentials: true
+  }
+});
+
+// Make 'io' globally accessible to all controllers
+app.set('socketio', io);
+
+// Middleware
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
 
 // 🚨 BULLETPROOF FIX: Forces Express to look in the absolute root directory
@@ -106,7 +115,7 @@ app.get('/', (req, res) => {
     success: true,
     status: 'ok',
     service: 'zamdey-backend',
-    databaseConfigured: Boolean(process.env.DATABASE_URL)
+    databaseConfigured: prisma.isDatabaseConfigured()
   });
 });
 
@@ -115,13 +124,13 @@ app.get('/health', (req, res) => {
     success: true,
     status: 'ok',
     service: 'zamdey-backend',
-    databaseConfigured: Boolean(process.env.DATABASE_URL)
+    databaseConfigured: prisma.isDatabaseConfigured()
   });
 });
 
 // 🔄 ENSURE RUNTIME SCHEMA SYNC BEFORE API REQUESTS
 app.use('/api', async (req, res, next) => {
-  if (!process.env.DATABASE_URL) {
+  if (!prisma.isDatabaseConfigured()) {
     const isPublicSupportGet =
       req.method === 'GET' &&
       (req.path === '/support' || req.path === '/auth/support');
@@ -194,9 +203,9 @@ io.on('connection', (socket) => {
 });
 
 // 🚀 START SERVER
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 3000;
 
-server.listen(PORT, () => {
+server.listen(PORT, '0.0.0.0', () => {
   console.log(`✅ Server & WebSockets running on port ${PORT}`);
 });
 

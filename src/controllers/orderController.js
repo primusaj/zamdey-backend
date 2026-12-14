@@ -1,5 +1,4 @@
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../utils/prisma');
 const { sendWhatsApp } = require('../services/whatsappService');
 const accountingService = require('../services/accountingService'); // 🚀 INJECTED ACCOUNTING SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
