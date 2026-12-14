@@ -7,7 +7,9 @@
     "start": "node prisma/syncDb.js && node src/app.js",
     "dev": "nodemon src/app.js",
     "build": "prisma generate && node prisma/syncDb.js",
-    "lint": "node --check src/app.js && node debug_server.js"
+    "lint": "node --check src/app.js && node debug_server.js",
+    "seed": "node prisma/seed.js",
+    "db:reset-seed": "node prisma/seed.js --clean"
   },
   "keywords": [],
   "author": "",

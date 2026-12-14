@@ -6,6 +6,7 @@ const { Server } = require('socket.io');
 const path = require('path'); 
 const prisma = require('./utils/prisma');
 const { ensureSchema } = require('./utils/ensureSchema');
+const { ensureAdminSeeded } = require('./utils/seedAdmin');
 
 // Import Routes
 const authRoutes = require('./routes/authRoutes');
@@ -22,10 +23,17 @@ const supportRoutes = require('./routes/supportRoutes');
 
 dotenv.config();
 
-let schemaReadyPromise = ensureSchema().catch((err) => {
-  console.error('⚠️ Startup schema sync warning:', err.message);
-  return false;
-});
+let schemaReadyPromise = ensureSchema()
+  .then(async (ok) => {
+    await ensureAdminSeeded().catch((err) => {
+      console.error('⚠️ Startup admin seed warning:', err.message);
+    });
+    return ok;
+  })
+  .catch((err) => {
+    console.error('⚠️ Startup schema sync warning:', err.message);
+    return false;
+  });
 
 const app = express();
 const server = http.createServer(app); 

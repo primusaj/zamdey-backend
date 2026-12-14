@@ -38,8 +38,15 @@ async function main() {
 
   try {
     execSync('npx prisma db push --accept-data-loss', { stdio: 'inherit' });
+    const { ensureAdminSeeded } = require('../src/utils/seedAdmin');
+    await ensureAdminSeeded();
   } catch (err) {
-    console.warn('⚠️ Database schema push skipped (database unreachable):', err.message);
+    console.warn('⚠️ Database schema push/seed skipped:', err.message);
+  } finally {
+    const sharedPrisma = require('../src/utils/prisma');
+    if (sharedPrisma.$disconnect) {
+      await sharedPrisma.$disconnect().catch(() => {});
+    }
   }
 }
 
