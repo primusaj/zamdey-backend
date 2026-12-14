@@ -1,4 +1,5 @@
 const prisma = require('../utils/prisma');
+const { resolveMediaUrl } = require('../utils/mediaStorage');
 
 // GET /api/menu (Fetch popular items)
 exports.getAllMenuItems = async (req, res) => {
@@ -20,7 +21,7 @@ exports.getAllMenuItems = async (req, res) => {
       description: item.description,
       price: item.price,
       // Use DB image or a fallback if missing
-      image_url: item.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800",
+      image_url: resolveMediaUrl(item.image_url, req) || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800",
       rating: 4.5,
       category: item.category,
       restaurant_name: item.restaurant?.restaurant_name

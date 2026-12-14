@@ -25,6 +25,7 @@ const ALL_TABLES = [
   '"CustomerProfile"',
   '"Zone"',
   '"User"',
+  '"MediaFile"',
 ];
 
 async function cleanDatabase() {

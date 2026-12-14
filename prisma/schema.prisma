@@ -439,3 +439,11 @@ model SupportTicket {
   created_at DateTime            @default(now())
   updated_at DateTime            @updatedAt
 }
+
+model MediaFile {
+  id         String   @id @default(uuid())
+  filename   String   @unique
+  mime_type  String
+  data       Bytes
+  created_at DateTime @default(now())
+}

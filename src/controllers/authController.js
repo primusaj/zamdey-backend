@@ -1,5 +1,6 @@
 const prisma = require('../utils/prisma');
 const { ensureSchema } = require('../utils/ensureSchema');
+const { saveUploadedFile } = require('../utils/mediaStorage');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
@@ -79,13 +80,13 @@ const register = async (req, res) => {
 
     if (req.files) {
         if (req.files.idCardFront && req.files.idCardFront[0]) {
-            id_card_front_url = req.files.idCardFront[0].path.replace(/\\/g, '/');
+            id_card_front_url = await saveUploadedFile(req.files.idCardFront[0], req);
         }
         if (req.files.idCardBack && req.files.idCardBack[0]) {
-            id_card_back_url = req.files.idCardBack[0].path.replace(/\\/g, '/');
+            id_card_back_url = await saveUploadedFile(req.files.idCardBack[0], req);
         }
         if (req.files.drivingLicense && req.files.drivingLicense[0]) {
-            license_url = req.files.drivingLicense[0].path.replace(/\\/g, '/');
+            license_url = await saveUploadedFile(req.files.drivingLicense[0], req);
         }
     }
 

@@ -1,4 +1,5 @@
 const prisma = require('../utils/prisma');
+const { resolveMediaUrl } = require('../utils/mediaStorage');
 const bcrypt = require('bcryptjs');
 const pawaPayService = require('../services/pawaPayService'); // 🚀 INJECTED PAWAPAY SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
@@ -239,8 +240,8 @@ exports.getPendingApprovals = async (req, res) => {
           phone: r.phone || r.user.phone, 
           address: r.address,
           zone_id: r.zone_id,
-          id_card_front_url: r.id_card_front_url,
-          id_card_back_url: r.id_card_back_url,
+          id_card_front_url: resolveMediaUrl(r.id_card_front_url, req),
+          id_card_back_url: resolveMediaUrl(r.id_card_back_url, req),
           momo_number: r.momo_number,
           momo_provider: r.momo_provider,
           momo_account_name: r.momo_account_name
@@ -253,9 +254,9 @@ exports.getPendingApprovals = async (req, res) => {
           phone: r.phone || r.user.phone, 
           vehicle: r.vehicle_type,
           current_zone: r.current_zone,
-          id_card_front_url: r.id_card_front_url,
-          id_card_back_url: r.id_card_back_url,
-          license_url: r.license_url,
+          id_card_front_url: resolveMediaUrl(r.id_card_front_url, req),
+          id_card_back_url: resolveMediaUrl(r.id_card_back_url, req),
+          license_url: resolveMediaUrl(r.license_url, req),
           momo_number: r.momo_number,
           momo_provider: r.momo_provider,
           momo_account_name: r.momo_account_name
@@ -325,6 +326,8 @@ exports.getAllRestaurants = async (req, res) => {
       momo_number: r.momo_number,
       momo_provider: r.momo_provider,
       momo_account_name: r.momo_account_name,
+      logo_url: resolveMediaUrl(r.logo_url, req),
+      cover_image: resolveMediaUrl(r.cover_image, req),
       total_revenue: revenueMap.get(r.id) || 0
     }));
     res.json(formatted);

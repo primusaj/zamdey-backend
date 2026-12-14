@@ -1,10 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const multer = require('multer');
-
-// --- MULTER CONFIGURATION ---
-// This tells Multer to temporarily save uploaded files in an "uploads" folder
-const upload = multer({ dest: 'uploads/' });
+const upload = require('../middleware/uploadMiddleware');
 
 // --- IMPORTS ---
 const restaurantController = require('../controllers/restaurantController');

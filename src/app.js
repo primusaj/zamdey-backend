@@ -37,6 +37,7 @@ let schemaReadyPromise = syncAndSeed().catch((err) => {
 });
 
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app); 
 
 const normalizeOrigin = (origin) =>
@@ -108,8 +109,35 @@ app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
 
 
-// 🚨 BULLETPROOF FIX: Forces Express to look in the absolute root directory
-app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
+// Serve local static files if cached on disk, otherwise serve persisted files from PostgreSQL
+app.use('/uploads', express.static(path.join(process.cwd(), 'uploads'), {
+  setHeaders: (res) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  }
+}));
+
+app.get('/uploads/:filename', async (req, res) => {
+  try {
+    const filename = path.basename(req.params.filename || '');
+    if (!filename || !prisma.isDatabaseConfigured()) {
+      return res.status(404).json({ message: 'File not found' });
+    }
+
+    const media = await prisma.mediaFile.findUnique({ where: { filename } });
+    if (!media || !media.data) {
+      return res.status(404).json({ message: 'File not found' });
+    }
+
+    res.setHeader('Content-Type', media.mime_type || 'image/jpeg');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    return res.send(Buffer.from(media.data));
+  } catch (error) {
+    console.error('Serve Upload Error:', error);
+    return res.status(500).json({ message: 'Failed to load image' });
+  }
+});
 
 // 🛡️ CRITICAL SECURITY BYPASS: WEBHOOKS
 app.use('/api/payments/pawapay/webhook', express.raw({ type: 'application/json' }));

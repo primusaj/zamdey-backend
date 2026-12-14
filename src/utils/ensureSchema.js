@@ -67,7 +67,16 @@ const DDL_STATEMENTS = [
       FOREIGN KEY ("user_id") REFERENCES "User"("id")
       ON DELETE SET NULL ON UPDATE CASCADE;
     END IF;
-  END $$;`
+  END $$;`,
+  `CREATE TABLE IF NOT EXISTS "MediaFile" (
+    "id" TEXT NOT NULL,
+    "filename" TEXT NOT NULL,
+    "mime_type" TEXT NOT NULL,
+    "data" BYTEA NOT NULL,
+    "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "MediaFile_pkey" PRIMARY KEY ("id")
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "MediaFile_filename_key" ON "MediaFile"("filename");`
 ];
 
 const ensureSchema = async ({ force = false } = {}) => {

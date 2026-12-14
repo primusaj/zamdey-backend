@@ -1,4 +1,5 @@
 const prisma = require('../utils/prisma');
+const { saveUploadedFile, resolveMediaUrl } = require('../utils/mediaStorage');
 
 // ==========================================
 // 1. PUBLIC ROUTES (For Customer App)
@@ -29,25 +30,31 @@ exports.getAllRestaurants = async (req, res) => {
       }
     });
 
-    const formatted = restaurants.map(r => ({
-      id: r.id,
-      name: r.restaurant_name, 
-      title: r.restaurant_name, 
-      restaurant_name: r.restaurant_name,
-      slogan: r.slogan || "", 
-      image: r.cover_image || "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800",
-      logo: r.logo_url || "https://via.placeholder.com/150", 
-      description: r.description || "Delicious meals prepared fresh daily.", 
-      rating: r.rating || 4.5, 
-      time: r.prep_time || '30-45 min', 
-      operating_hours: r.operating_hours || "08:00 AM - 10:00 PM", 
-      minOrderValue: r.minimum_order_value || 0, 
-      deliveryFee: r.zone ? `${r.zone.base_price} XAF` : '1000 XAF', 
-      tags: r.tags && r.tags.length > 0 ? r.tags : ['General', 'Local'], 
-      category: r.tags && r.tags.length > 0 ? r.tags[0] : 'General', 
-      zone_id: r.zone_id,
-      location: r.address 
-    }));
+    const formatted = restaurants.map(r => {
+      const coverUrl = resolveMediaUrl(r.cover_image, req) || "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800";
+      const logoUrl = resolveMediaUrl(r.logo_url, req) || "https://via.placeholder.com/150";
+      return {
+        id: r.id,
+        name: r.restaurant_name, 
+        title: r.restaurant_name, 
+        restaurant_name: r.restaurant_name,
+        slogan: r.slogan || "", 
+        image: coverUrl,
+        cover_image: coverUrl,
+        logo: logoUrl, 
+        logo_url: logoUrl,
+        description: r.description || "Delicious meals prepared fresh daily.", 
+        rating: r.rating || 4.5, 
+        time: r.prep_time || '30-45 min', 
+        operating_hours: r.operating_hours || "08:00 AM - 10:00 PM", 
+        minOrderValue: r.minimum_order_value || 0, 
+        deliveryFee: r.zone ? `${r.zone.base_price} XAF` : '1000 XAF', 
+        tags: r.tags && r.tags.length > 0 ? r.tags : ['General', 'Local'], 
+        category: r.tags && r.tags.length > 0 ? r.tags[0] : 'General', 
+        zone_id: r.zone_id,
+        location: r.address 
+      };
+    });
 
     res.json(formatted);
   } catch (error) {
@@ -84,12 +91,15 @@ exports.getMenu = async (req, res) => {
         promo_price: item.promo_price,
         is_popular: item.is_popular,
         tags: item.tags,
-        image_url: item.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800",
+        image_url: resolveMediaUrl(item.image_url, req) || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=800",
         rating: item.restaurant?.rating || 4.5,
         category: item.category,
         restaurant_name: item.restaurant?.restaurant_name,
         restaurant_id: item.restaurant_id,
-        restaurant: item.restaurant 
+        restaurant: item.restaurant ? {
+          ...item.restaurant,
+          logo_url: resolveMediaUrl(item.restaurant.logo_url, req)
+        } : item.restaurant
     }));
 
     res.json(formattedItems);
@@ -260,7 +270,11 @@ exports.getProfile = async (req, res) => {
       where: { user_id: userId }
     });
     if (!profile) return res.status(404).json({ message: "Profile not found" });
-    res.json(profile);
+    res.json({
+      ...profile,
+      logo_url: resolveMediaUrl(profile.logo_url, req),
+      cover_image: resolveMediaUrl(profile.cover_image, req)
+    });
   } catch (error) {
     res.status(500).json({ message: "Server Error" });
   }
@@ -281,10 +295,10 @@ exports.updateProfile = async (req, res) => {
 
     if (req.files) {
         if (req.files.logo && req.files.logo[0]) {
-            logo_url = req.files.logo[0].path.replace(/\\/g, '/'); 
+            logo_url = await saveUploadedFile(req.files.logo[0], req); 
         }
         if (req.files.cover && req.files.cover[0]) {
-            cover_image = req.files.cover[0].path.replace(/\\/g, '/'); 
+            cover_image = await saveUploadedFile(req.files.cover[0], req); 
         }
     }
 
@@ -321,7 +335,11 @@ exports.updateProfile = async (req, res) => {
       }
     });
     
-    res.json(updated);
+    res.json({
+      ...updated,
+      logo_url: resolveMediaUrl(updated.logo_url, req),
+      cover_image: resolveMediaUrl(updated.cover_image, req)
+    });
   } catch (error) {
     console.error("Profile Update Error:", error);
     res.status(500).json({ message: "Update failed" });
@@ -366,7 +384,10 @@ exports.getMyMenu = async (req, res) => {
       where: { restaurant_id: profile.id },
       orderBy: { created_at: 'desc' }
     });
-    res.json(items);
+    res.json(items.map(item => ({
+      ...item,
+      image_url: resolveMediaUrl(item.image_url, req)
+    })));
   } catch (error) {
     res.status(500).json({ message: "Failed to load menu" });
   }
@@ -378,8 +399,8 @@ exports.addMenuItem = async (req, res) => {
     const { name, price, promo_price, description, category, tags, is_popular } = req.body;
     
     let imageUrl = "https://placehold.co/600x400"; 
-    if (req.file && req.file.path) {
-        imageUrl = req.file.path.replace(/\\/g, '/'); 
+    if (req.file) {
+        imageUrl = await saveUploadedFile(req.file, req); 
     } else if (req.body.image_url && typeof req.body.image_url === 'string') {
         imageUrl = req.body.image_url; 
     }
@@ -444,8 +465,8 @@ exports.updateMenuItem = async (req, res) => {
     }
 
     let imageUrl = existingItem.image_url; 
-    if (req.file && req.file.path) {
-        imageUrl = req.file.path.replace(/\\/g, '/'); 
+    if (req.file) {
+        imageUrl = await saveUploadedFile(req.file, req); 
     } else if (req.body.image_url && typeof req.body.image_url === 'string') {
         imageUrl = req.body.image_url; 
     }
@@ -478,7 +499,10 @@ exports.updateMenuItem = async (req, res) => {
       }
     });
 
-    res.json(updatedItem);
+    res.json({
+      ...updatedItem,
+      image_url: resolveMediaUrl(updatedItem.image_url, req)
+    });
   } catch (error) {
     console.error("Update Item Error:", error);
     res.status(500).json({ message: "Failed to update item" });

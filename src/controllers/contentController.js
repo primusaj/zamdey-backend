@@ -1,4 +1,5 @@
 const prisma = require('../utils/prisma');
+const { saveUploadedFile, resolveMediaUrl } = require('../utils/mediaStorage');
 
 // ==========================================
 // 📱 1. PUBLIC APP ROUTE (For Mobile Home Screen)
@@ -21,7 +22,12 @@ exports.getHomeContent = async (req, res) => {
             orderBy: { sort_order: 'asc' }
         });
 
-        res.json({ success: true, categories, promotions });
+        const resolvedPromotions = promotions.map(p => ({
+            ...p,
+            image_url: resolveMediaUrl(p.image_url, req)
+        }));
+
+        res.json({ success: true, categories, promotions: resolvedPromotions });
     } catch (error) {
         console.error("Fetch Home Content Error:", error);
         res.status(500).json({ success: false, message: "Failed to load home content" });
@@ -108,7 +114,11 @@ exports.getAllPromotions = async (req, res) => {
             include: { restaurant: { select: { restaurant_name: true } } },
             orderBy: { sort_order: 'asc' } 
         });
-        res.json({ success: true, promotions });
+        const resolvedPromotions = promotions.map(p => ({
+            ...p,
+            image_url: resolveMediaUrl(p.image_url, req)
+        }));
+        res.json({ success: true, promotions: resolvedPromotions });
     } catch (error) {
         res.status(500).json({ success: false, message: "Failed to fetch promotions" });
     }
@@ -122,8 +132,8 @@ exports.createPromotion = async (req, res) => {
 
         // Handle Image Upload (Requires Multer middleware on the route)
         let image_url = "https://placehold.co/600x400"; 
-        if (req.file && req.file.path) {
-            image_url = req.file.path.replace(/\\/g, '/'); 
+        if (req.file) {
+            image_url = await saveUploadedFile(req.file, req); 
         } else if (req.body.image_url && typeof req.body.image_url === 'string') {
             image_url = req.body.image_url; 
         }
@@ -158,8 +168,8 @@ exports.updatePromotion = async (req, res) => {
         if (!existingPromo) return res.status(404).json({ success: false, message: "Promotion not found" });
 
         let image_url = existingPromo.image_url; 
-        if (req.file && req.file.path) {
-            image_url = req.file.path.replace(/\\/g, '/'); 
+        if (req.file) {
+            image_url = await saveUploadedFile(req.file, req); 
         } else if (req.body.image_url && typeof req.body.image_url === 'string') {
             image_url = req.body.image_url; 
         }
