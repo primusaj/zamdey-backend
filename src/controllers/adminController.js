@@ -620,7 +620,9 @@ exports.suspendUser = async (req, res) => {
 exports.deleteRider = async (req, res) => {
     try {
         const { id } = req.params;
-        const profile = await prisma.riderProfile.findUnique({ where: { id } });
+        const profile = await prisma.riderProfile.findFirst({
+            where: { OR: [{ id }, { user_id: id }] }
+        });
         if (!profile) return res.status(404).json({ message: "Rider not found" });
 
         await prisma.$transaction(async (tx) => {
@@ -648,7 +650,12 @@ exports.deleteRider = async (req, res) => {
                 data: { rider_id: null }
             });
 
-            await tx.user.delete({ where: { id: profile.user_id } });
+            await tx.payoutRequest.deleteMany({
+                where: { rider_id: profile.id }
+            });
+
+            await tx.riderProfile.delete({ where: { id: profile.id } });
+            await tx.user.deleteMany({ where: { id: profile.user_id } });
         });
 
         res.json({ success: true, message: "Deleted successfully" });
@@ -661,24 +668,41 @@ exports.deleteRider = async (req, res) => {
 exports.deleteRestaurant = async (req, res) => {
     try {
         const { id } = req.params;
-        const profile = await prisma.restaurantProfile.findUnique({ where: { id } });
+        const profile = await prisma.restaurantProfile.findFirst({
+            where: { OR: [{ id }, { user_id: id }] }
+        });
         if (!profile) return res.status(404).json({ message: "Restaurant not found" });
 
-        const orderCount = await prisma.order.count({
-            where: { restaurant_id: profile.id }
-        });
-
-        if (orderCount > 0) {
-            return res.status(409).json({
-                message: "Cannot delete a vendor with existing order history. Use Suspend instead to preserve financial records."
-            });
-        }
-
         await prisma.$transaction(async (tx) => {
+            const [orders, menuItems] = await Promise.all([
+                tx.order.findMany({
+                    where: { restaurant_id: profile.id },
+                    select: { id: true }
+                }),
+                tx.menuItem.findMany({
+                    where: { restaurant_id: profile.id },
+                    select: { id: true }
+                })
+            ]);
+
+            const orderIds = orders.map(o => o.id);
+            const menuItemIds = menuItems.map(m => m.id);
+
+            if (orderIds.length > 0 || menuItemIds.length > 0) {
+                const orFilters = [];
+                if (orderIds.length > 0) orFilters.push({ order_id: { in: orderIds } });
+                if (menuItemIds.length > 0) orFilters.push({ menu_item_id: { in: menuItemIds } });
+                await tx.orderItem.deleteMany({ where: { OR: orFilters } });
+            }
+
+            await tx.order.deleteMany({ where: { restaurant_id: profile.id } });
+            await tx.payoutRequest.deleteMany({ where: { restaurant_id: profile.id } });
             await tx.promotion.deleteMany({ where: { restaurant_id: profile.id } });
             await tx.menuItem.deleteMany({ where: { restaurant_id: profile.id } });
             await tx.transaction.deleteMany({ where: { restaurant_id: profile.id } });
-            await tx.user.delete({ where: { id: profile.user_id } });
+
+            await tx.restaurantProfile.delete({ where: { id: profile.id } });
+            await tx.user.deleteMany({ where: { id: profile.user_id } });
         });
 
         res.json({ success: true, message: "Deleted successfully" });

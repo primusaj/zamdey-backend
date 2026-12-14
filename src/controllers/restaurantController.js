@@ -488,9 +488,13 @@ exports.updateMenuItem = async (req, res) => {
 exports.deleteMenuItem = async (req, res) => {
   try {
     const { id } = req.params;
-    await prisma.menuItem.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      await tx.orderItem.deleteMany({ where: { menu_item_id: id } });
+      await tx.menuItem.delete({ where: { id } });
+    });
     res.json({ message: "Item deleted" });
   } catch (error) {
+    console.error("Delete Item Error:", error);
     res.status(500).json({ message: "Failed to delete item" });
   }
 };
