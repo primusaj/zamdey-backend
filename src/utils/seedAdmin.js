@@ -9,18 +9,17 @@ const ensureAdminSeeded = async () => {
     return false;
   }
 
-  const adminCount = await prisma.user.count({
-    where: { role: 'ADMIN' }
-  });
-
-  if (adminCount > 0) {
-    return false;
-  }
-
   const existingUser = await prisma.user.findUnique({
     where: { email: DEFAULT_ADMIN_EMAIL },
     include: { admin_profile: true }
   });
+
+  if (existingUser && existingUser.role === 'ADMIN') {
+    if (!existingUser.admin_profile) {
+      await prisma.adminProfile.create({ data: { user_id: existingUser.id } });
+    }
+    return false;
+  }
 
   const passwordHash = await bcrypt.hash(DEFAULT_ADMIN_PASSWORD, 10);
 

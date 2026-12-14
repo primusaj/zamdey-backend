@@ -1,5 +1,7 @@
 const express = require('express');
 const dotenv = require('dotenv');
+dotenv.config();
+
 const cors = require('cors');
 const http = require('http'); 
 const { Server } = require('socket.io'); 
@@ -21,19 +23,18 @@ const notificationRoutes = require('./routes/notificationRoutes'); // 🔔 1. IM
 const contentRoutes = require('./routes/contentRoutes'); // 🖼️ IMPORT CONTENT ROUTES
 const supportRoutes = require('./routes/supportRoutes');
 
-dotenv.config();
-
-let schemaReadyPromise = ensureSchema()
-  .then(async (ok) => {
-    await ensureAdminSeeded().catch((err) => {
-      console.error('⚠️ Startup admin seed warning:', err.message);
-    });
-    return ok;
-  })
-  .catch((err) => {
-    console.error('⚠️ Startup schema sync warning:', err.message);
-    return false;
+const syncAndSeed = async () => {
+  const ok = await ensureSchema();
+  await ensureAdminSeeded().catch((err) => {
+    console.error('⚠️ Startup admin seed warning:', err.message);
   });
+  return ok;
+};
+
+let schemaReadyPromise = syncAndSeed().catch((err) => {
+  console.error('⚠️ Startup schema sync warning:', err.message);
+  return false;
+});
 
 const app = express();
 const server = http.createServer(app); 
@@ -154,7 +155,7 @@ app.use('/api', async (req, res, next) => {
   try {
     const ok = await schemaReadyPromise;
     if (!ok) {
-      schemaReadyPromise = ensureSchema().catch(() => false);
+      schemaReadyPromise = syncAndSeed().catch(() => false);
       await schemaReadyPromise;
     }
   } catch (err) {
