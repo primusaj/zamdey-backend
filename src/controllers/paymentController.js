@@ -9,13 +9,21 @@ exports.initiatePayment = async (req, res) => {
     try {
         const { order_id, phone_number, momo_provider } = req.body;
 
+        if (!order_id || !phone_number) {
+            return res.status(400).json({ error: "order_id and phone_number are required" });
+        }
+
         const order = await prisma.order.findUnique({ where: { id: order_id } });
         if (!order) return res.status(404).json({ error: "Order not found" });
+
+        if (order.payment_status === 'IN_ESCROW' || order.payment_status === 'SETTLED') {
+            return res.status(400).json({ error: "Order is already paid" });
+        }
 
         const paymentResult = await pawaPayService.initiateCharge(order.total_amount, phone_number, order.id, momo_provider);
 
         if (!paymentResult.success) {
-            return res.status(500).json({ error: "Failed to initiate mobile money prompt" });
+            return res.status(502).json({ error: paymentResult.error || "Failed to initiate mobile money prompt" });
         }
 
         await prisma.order.update({
@@ -116,7 +124,7 @@ exports.getPaymentStatus = async (req, res) => {
             if (remote.success && remote.status === 'COMPLETED') {
                 const locked = await lockOrderEscrow(order, req.app?.get('socketio'));
                 order = locked || await prisma.order.findUnique({ where: { id: order.id } });
-            } else if (remote.success && (remote.status === 'FAILED' || remote.status === 'REJECTED')) {
+            } else if (remote.success && ['FAILED', 'REJECTED', 'CANCELLED'].includes(remote.status)) {
                 await markOrderPaymentFailed(depositId);
                 order = await prisma.order.findUnique({ where: { id: order.id } });
             }
@@ -143,57 +151,61 @@ exports.getPaymentStatus = async (req, res) => {
 exports.pawapayWebhook = async (req, res) => {
     try {
         const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : JSON.stringify(req.body || {});
-        const payload = typeof req.body === 'object' && !Buffer.isBuffer(req.body)
+        const parsed = typeof req.body === 'object' && !Buffer.isBuffer(req.body)
             ? req.body
             : JSON.parse(rawBody || '{}');
 
-        const { depositId, payoutId, status } = payload;
+        const events = Array.isArray(parsed) ? parsed : [parsed];
         const io = req.app.get('socketio');
 
-        // ------------------------------------------
-        // A. DEPOSIT WEBHOOK (Customer Order Payment)
-        // ------------------------------------------
-        if (depositId) {
-            console.log(`📥 PawaPay Webhook Received: Deposit ${depositId} is ${status}`);
+        for (const payload of events) {
+            const { depositId, payoutId } = payload || {};
+            const status = payload?.status ? String(payload.status).trim().toUpperCase() : '';
 
-            if (status === 'COMPLETED') {
-                const existingOrder = await prisma.order.findUnique({
-                    where: { pawapay_reference: depositId }
-                });
+            // ------------------------------------------
+            // A. DEPOSIT WEBHOOK (Customer Order Payment)
+            // ------------------------------------------
+            if (depositId) {
+                console.log(`📥 PawaPay Webhook Received: Deposit ${depositId} is ${status}`);
 
-                await lockOrderEscrow(existingOrder, io);
-            } else if (status === 'FAILED') {
-                await markOrderPaymentFailed(depositId);
-            }
-        }
-
-        // ------------------------------------------
-        // B. PAYOUT WEBHOOK (Vendor / Rider Disbursement)
-        // ------------------------------------------
-        if (payoutId) {
-            console.log(`📥 PawaPay Webhook Received: Payout ${payoutId} is ${status}`);
-
-            const payoutReq = await prisma.payoutRequest.findUnique({
-                where: { pawapay_reference: payoutId },
-                include: { restaurant: true, rider: true }
-            });
-
-            if (payoutReq) {
-                const isRider = payoutReq.requester_type === 'RIDER' || Boolean(payoutReq.rider_id);
-                const party = isRider ? payoutReq.rider : payoutReq.restaurant;
-
-                if (status === 'COMPLETED' && payoutReq.status !== 'COMPLETED' && payoutReq.status !== 'CANCELLED') {
-                    const completedReq = await prisma.payoutRequest.update({
-                        where: { id: payoutReq.id },
-                        data: { status: 'COMPLETED', processed_at: new Date() }
+                if (status === 'COMPLETED') {
+                    const existingOrder = await prisma.order.findUnique({
+                        where: { pawapay_reference: depositId }
                     });
 
-                    if (io && party) {
-                        const roleLower = isRider ? 'rider' : 'restaurant';
-                        io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', completedReq);
-                        io.to(`${roleLower}_${party.id}`).emit('payout_updated', completedReq);
-                    }
-                } else if (status === 'FAILED') {
+                    await lockOrderEscrow(existingOrder, io);
+                } else if (['FAILED', 'REJECTED', 'CANCELLED'].includes(status)) {
+                    await markOrderPaymentFailed(depositId);
+                }
+            }
+
+            // ------------------------------------------
+            // B. PAYOUT WEBHOOK (Vendor / Rider Disbursement)
+            // ------------------------------------------
+            if (payoutId) {
+                console.log(`📥 PawaPay Webhook Received: Payout ${payoutId} is ${status}`);
+
+                const payoutReq = await prisma.payoutRequest.findUnique({
+                    where: { pawapay_reference: payoutId },
+                    include: { restaurant: true, rider: true }
+                });
+
+                if (payoutReq) {
+                    const isRider = payoutReq.requester_type === 'RIDER' || Boolean(payoutReq.rider_id);
+                    const party = isRider ? payoutReq.rider : payoutReq.restaurant;
+
+                    if (status === 'COMPLETED' && payoutReq.status !== 'COMPLETED' && payoutReq.status !== 'CANCELLED') {
+                        const completedReq = await prisma.payoutRequest.update({
+                            where: { id: payoutReq.id },
+                            data: { status: 'COMPLETED', processed_at: new Date() }
+                        });
+
+                        if (io && party) {
+                            const roleLower = isRider ? 'rider' : 'restaurant';
+                            io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', completedReq);
+                            io.to(`${roleLower}_${party.id}`).emit('payout_updated', completedReq);
+                        }
+                    } else if (['FAILED', 'REJECTED', 'CANCELLED'].includes(status)) {
                     const refundedReq = await prisma.$transaction(async (tx) => {
                         const cancelled = await tx.payoutRequest.updateMany({
                             where: {
@@ -243,6 +255,7 @@ exports.pawapayWebhook = async (req, res) => {
                     console.log(`❌ Payout ${payoutId} Failed asynchronously. Wallet refunded.`);
                 }
             }
+        }
         }
 
         res.status(200).send('OK');
