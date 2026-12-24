@@ -37,6 +37,13 @@ exports.initiatePayment = async (req, res) => {
             return res.status(400).json({ error: "Order is already paid" });
         }
 
+        if (order.status !== 'CONFIRMED') {
+            return res.status(400).json({
+                error: "Waiting for the restaurant to confirm your order before payment.",
+                awaitingConfirmation: order.status === 'PENDING'
+            });
+        }
+
         if (order.pawapay_reference && order.payment_status === 'PENDING') {
             const existingStatus = await pawaPayService.checkDepositStatus(order.pawapay_reference);
             if (existingStatus.success && existingStatus.status === 'COMPLETED') {
@@ -81,7 +88,7 @@ exports.initiatePayment = async (req, res) => {
             where: {
                 id: order_id,
                 payment_status: 'PENDING',
-                status: { notIn: ['CANCELLED', 'DELIVERED'] },
+                status: 'CONFIRMED',
                 pawapay_reference: order.pawapay_reference
             },
             data: { pawapay_reference: paymentResult.depositId }
@@ -115,7 +122,6 @@ const lockOrderEscrow = async (existingOrder, io) => {
         where: { id: existingOrder.id, payment_status: 'PENDING' },
         data: {
             payment_status: 'IN_ESCROW',
-            status: 'PENDING',
             delivery_otp: generatedOtp
         }
     });
@@ -125,17 +131,17 @@ const lockOrderEscrow = async (existingOrder, io) => {
     const updatedOrder = await prisma.order.findUnique({ where: { id: existingOrder.id } });
     if (!updatedOrder) return null;
 
-    console.log(`✅ Escrow Locked. Order PENDING. OTP preserved/generated: ${updatedOrder.delivery_otp}`);
+    console.log(`✅ Escrow Locked. Order status preserved (${updatedOrder.status}). OTP preserved/generated: ${updatedOrder.delivery_otp}`);
 
     if (io) {
         io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', {
             orderId: updatedOrder.id,
-            message: "NEW PAID ORDER! Review and Accept!"
+            message: "ORDER PAID! Ready to Start Preparing!"
         });
 
         io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', {
             orderId: updatedOrder.id,
-            message: "NEW PAID ORDER! Review and Accept!"
+            message: "ORDER PAID! Ready to Start Preparing!"
         });
     }
 
@@ -146,8 +152,8 @@ const lockOrderEscrow = async (existingOrder, io) => {
     if (restaurant?.user_id) {
         await notificationService.sendNotification({
             userId: restaurant.user_id,
-            title: "New Paid Order! 🛒",
-            body: `Order #${updatedOrder.ticket_number} is paid and ready for your confirmation.`,
+            title: "Payment Received! Start Preparing 🔥",
+            body: `Order #${updatedOrder.ticket_number} has been paid and is ready to prepare.`,
             type: "ORDER_UPDATE",
             targetId: updatedOrder.id,
             io: io
@@ -158,8 +164,8 @@ const lockOrderEscrow = async (existingOrder, io) => {
     for (const admin of admins) {
         await notificationService.sendNotification({
             userId: admin.id,
-            title: "🛒 New Paid Order",
-            body: `Order #${updatedOrder.ticket_number} has been paid and sent to the kitchen.`,
+            title: "🛒 Order Paid",
+            body: `Order #${updatedOrder.ticket_number} has been paid and is ready to prepare.`,
             type: "SYSTEM_ALERT",
             io: io
         });

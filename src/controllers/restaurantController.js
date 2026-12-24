@@ -1,6 +1,7 @@
 const prisma = require('../utils/prisma');
 const { saveUploadedFile, resolveMediaUrl } = require('../utils/mediaStorage');
 const { parseStrictWholeXaf, normalizeMomoProvider } = require('../utils/validation');
+const notificationService = require('../services/notificationService');
 
 // ==========================================
 // 1. PUBLIC ROUTES (For Customer App)
@@ -240,7 +241,10 @@ exports.updateOrderStatus = async (req, res) => {
     const profile = await prisma.restaurantProfile.findUnique({ where: { user_id: userId } });
     if (!profile) return res.status(404).json({ message: 'Restaurant profile not found' });
 
-    const existingOrder = await prisma.order.findUnique({ where: { id } });
+    const existingOrder = await prisma.order.findUnique({
+        where: { id },
+        include: { customer: true }
+    });
     if (!existingOrder) return res.status(404).json({ message: 'Order not found' });
 
     if (existingOrder.restaurant_id !== profile.id) {
@@ -251,9 +255,13 @@ exports.updateOrderStatus = async (req, res) => {
         return res.status(400).json({ message: `Cannot update an order that is already ${existingOrder.status}.` });
     }
 
-    if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
+    if (status === 'CONFIRMED' && existingOrder.payment_status === 'FAILED') {
+        return res.status(400).json({ message: 'Cannot confirm an order whose payment failed.' });
+    }
+
+    if (['PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
         if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
-            return res.status(400).json({ message: 'Cannot accept or prepare an order before payment is confirmed.' });
+            return res.status(400).json({ message: 'Cannot prepare or dispatch an order before payment is confirmed.' });
         }
     }
 
@@ -262,10 +270,26 @@ exports.updateOrderStatus = async (req, res) => {
       data: { status },
       include: { restaurant: true } // 🚨 FIX: Included restaurant so we can ping the specific Zone Room
     });
+
+    const io = req.app.get('socketio');
+
+    if (status === 'CONFIRMED' && existingOrder.customer) {
+        await notificationService.sendNotification({
+            userId: existingOrder.customer.user_id,
+            title: existingOrder.payment_status === 'PENDING'
+                ? "Order Confirmed! Please Pay 💳"
+                : "Order Confirmed! ✅",
+            body: existingOrder.payment_status === 'PENDING'
+                ? `The kitchen confirmed Order #${order.ticket_number}. Complete payment to start preparation.`
+                : `The kitchen has accepted Order #${order.ticket_number}.`,
+            type: "ORDER_UPDATE",
+            targetId: order.id,
+            io: io
+        });
+    }
     
     // 🚀 OPERATION FLEETPULSE: THE BROADCAST TRIGGER
     if (status === 'READY_FOR_PICKUP') {
-        const io = req.app.get('socketio');
         if (io) {
             const zoneRoom = `zone_${order.restaurant.zone_id}`;
             io.to(zoneRoom).emit('order_broadcast', order);
