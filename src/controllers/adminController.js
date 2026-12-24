@@ -809,6 +809,16 @@ exports.processRiderPayouts = async (req, res) => {
           );
 
           if (!payoutResult.success) {
+              if (payoutResult.ambiguous && payoutResult.payoutId) {
+                  const inFlight = await prisma.payoutRequest.update({
+                      where: { id: payoutRequest.id },
+                      data: { pawapay_reference: payoutResult.payoutId }
+                  });
+                  processing++;
+                  io?.to(`rider_${rider.user_id}`).emit('payout_updated', inFlight);
+                  io?.to(`rider_${rider.id}`).emit('payout_updated', inFlight);
+                  continue;
+              }
               await prisma.$transaction(async (tx) => {
                   const cancelled = await tx.payoutRequest.updateMany({
                       where: { id: payoutRequest.id, status: 'PROCESSING' },
@@ -1014,6 +1024,21 @@ exports.processSingleRiderPayout = async (req, res) => {
       );
 
       if (!payoutResult.success) {
+          if (payoutResult.ambiguous && payoutResult.payoutId) {
+              const inFlight = await prisma.payoutRequest.update({
+                  where: { id: payoutRequest.id },
+                  data: { pawapay_reference: payoutResult.payoutId }
+              });
+              io?.to(`rider_${rider.user_id}`).emit('payout_updated', inFlight);
+              io?.to(`rider_${rider.id}`).emit('payout_updated', inFlight);
+              return res.status(202).json({
+                  success: true,
+                  status: 'PROCESSING',
+                  message: 'PawaPay timed out; payout is kept in PROCESSING until confirmed.',
+                  payoutId: payoutResult.payoutId,
+                  request: inFlight
+              });
+          }
           await prisma.$transaction(async (tx) => {
               const cancelled = await tx.payoutRequest.updateMany({
                   where: { id: payoutRequest.id, status: 'PROCESSING' },
@@ -1128,6 +1153,10 @@ exports.approveVendorPayout = async (req, res) => {
           return res.status(404).json({ message: "Payout request not found." });
       }
 
+      if (request.requester_type === 'PLATFORM') {
+          return res.status(400).json({ message: "Platform withdrawals cannot be approved via this route." });
+      }
+
       const isRider = request.requester_type === 'RIDER' || Boolean(request.rider_id);
       const party = isRider ? request.rider : request.restaurant;
 
@@ -1169,6 +1198,24 @@ exports.approveVendorPayout = async (req, res) => {
       );
 
       if (!payoutResult.success) {
+          if (payoutResult.ambiguous && payoutResult.payoutId) {
+              const inFlight = await prisma.payoutRequest.update({
+                  where: { id },
+                  data: { status: 'PROCESSING', pawapay_reference: payoutResult.payoutId }
+              });
+              lockedByMe = false;
+              const io = req.app.get('socketio');
+              const roleLower = isRider ? 'rider' : 'restaurant';
+              io?.to(`${roleLower}_${party.user_id}`).emit('payout_updated', inFlight);
+              io?.to(`${roleLower}_${party.id}`).emit('payout_updated', inFlight);
+              return res.status(202).json({
+                  success: true,
+                  status: 'PROCESSING',
+                  message: 'PawaPay timed out; payout is kept in PROCESSING until confirmed.',
+                  payoutId: payoutResult.payoutId,
+                  request: inFlight
+              });
+          }
           await prisma.payoutRequest.update({
               where: { id },
               data: { status: 'PENDING' }
@@ -1278,6 +1325,10 @@ exports.rejectVendorPayout = async (req, res) => {
 
       if (!request) {
           return res.status(404).json({ message: "Payout request not found." });
+      }
+
+      if (request.requester_type === 'PLATFORM') {
+          return res.status(400).json({ message: "Platform withdrawals cannot be rejected via this route." });
       }
 
       const isRider = request.requester_type === 'RIDER' || Boolean(request.rider_id);
@@ -1418,6 +1469,21 @@ exports.withdrawPlatformFunds = async (req, res) => {
         );
 
         if (!payoutResult.success) {
+            if (payoutResult.ambiguous && payoutResult.payoutId) {
+                const inFlightReq = await prisma.payoutRequest.update({
+                    where: { id: payoutRequest.id },
+                    data: { pawapay_reference: payoutResult.payoutId }
+                });
+                req.app.get('socketio')?.emit('payout_updated', inFlightReq);
+                return res.status(202).json({
+                    success: true,
+                    status: 'PROCESSING',
+                    message: 'PawaPay timed out; withdrawal is kept in PROCESSING until confirmed.',
+                    payoutId: payoutResult.payoutId,
+                    request: inFlightReq,
+                    remaining_balance: remainingAfterReserve
+                });
+            }
             await prisma.payoutRequest.updateMany({
                 where: { id: payoutRequest.id, status: 'PROCESSING' },
                 data: { status: 'CANCELLED', processed_at: new Date() }

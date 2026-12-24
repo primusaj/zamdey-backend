@@ -196,18 +196,6 @@ const createOrder = async (req, res) => {
       }
     });
 
-    // 🔔 NOTIFICATION: Alert the Vendor of a new order
-    if (restProfile) {
-        await notificationService.sendNotification({
-            userId: restProfile.user_id,
-            title: "New Order! 🛒",
-            body: `Order #${newOrder.ticket_number} requires your confirmation.`,
-            type: "ORDER_UPDATE",
-            targetId: newOrder.id,
-            io: req.app.get('socketio')
-        });
-    }
-
     res.status(201).json({ success: true, orderId: newOrder.id, fee: deliveryFee, total_amount: totalAmount });
 
   } catch (error) {

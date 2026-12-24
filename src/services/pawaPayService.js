@@ -283,6 +283,7 @@ exports.initiatePayout = async (
             return {
                 success: false,
                 status: remoteStatus,
+                ambiguous: false,
                 payoutId,
                 error: msg,
                 originalData: response.data
@@ -297,9 +298,13 @@ exports.initiatePayout = async (
         };
 
     } catch (error) {
+        const status = error.response?.status;
+        const ambiguous = !status || status >= 500 || error.code === 'ECONNABORTED';
         console.error("❌ PawaPay Payout Error:", error.response?.data || error.message);
         return {
             success: false,
+            ambiguous,
+            payoutId,
             error: extractFailureMessage(error.response?.data, error.message)
         };
     }

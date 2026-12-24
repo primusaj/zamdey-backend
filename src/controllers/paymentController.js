@@ -139,6 +139,21 @@ const lockOrderEscrow = async (existingOrder, io) => {
         });
     }
 
+    const restaurant = await prisma.restaurantProfile.findUnique({
+        where: { id: updatedOrder.restaurant_id },
+        select: { user_id: true }
+    });
+    if (restaurant?.user_id) {
+        await notificationService.sendNotification({
+            userId: restaurant.user_id,
+            title: "New Paid Order! 🛒",
+            body: `Order #${updatedOrder.ticket_number} is paid and ready for your confirmation.`,
+            type: "ORDER_UPDATE",
+            targetId: updatedOrder.id,
+            io: io
+        });
+    }
+
     const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
     for (const admin of admins) {
         await notificationService.sendNotification({
