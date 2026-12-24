@@ -7,15 +7,16 @@ const getConfig = () => {
     const token = (process.env.PAWAPAY_TOKEN || '').trim();
     const rawBaseUrl = (process.env.PAWAPAY_BASE_URL || '').trim().replace(/\/+$/, '');
     const defaultBaseUrl = process.env.NODE_ENV === 'production'
-        ? 'https://api.pawapay.cloud/v1'
-        : 'https://api.sandbox.pawapay.cloud/v1';
+        ? 'https://api.pawapay.io/v2'
+        : 'https://api.sandbox.pawapay.io/v2';
 
     let baseUrl = rawBaseUrl || defaultBaseUrl;
     if (!/\/v\d+$/i.test(baseUrl)) {
-        baseUrl = `${baseUrl}/v1`;
+        baseUrl = `${baseUrl}/v2`;
     }
 
-    return { token, baseUrl };
+    const isV2 = /\/v2$/i.test(baseUrl);
+    return { token, baseUrl, isV2 };
 };
 
 // 🛠️ HELPER: Format Phone Number
@@ -32,17 +33,22 @@ const formatPhone = (phone) => {
     return cleanPhone;
 };
 
-// 🛠️ HELPER: Determine Carrier (MTN or Orange)
-const getCorrespondent = (cleanPhone, momoProvider = null) => {
+// 🛠️ HELPER: Determine Provider / Correspondent (Cameroon MTN or Orange)
+// PawaPay Cameroon codes: MTN_MOMO_CMR and ORANGE_CMR
+const getProvider = (cleanPhone, momoProvider = null) => {
     const provider = typeof momoProvider === 'string' ? momoProvider.trim().toUpperCase() : '';
-    if (provider === 'ORANGE' || provider === 'ORANGE_MOMO_CMR') return 'ORANGE_MOMO_CMR';
-    if (provider === 'MTN' || provider === 'MTN_MOMO_CMR') return 'MTN_MOMO_CMR';
+    if (provider === 'ORANGE' || provider === 'ORANGE_CMR' || provider === 'ORANGE_MOMO_CMR') {
+        return 'ORANGE_CMR';
+    }
+    if (provider === 'MTN' || provider === 'MTN_MOMO_CMR') {
+        return 'MTN_MOMO_CMR';
+    }
     // Cameroon prefixes: Orange = 69x, 655-659; MTN = 67x, 68x, 650-654
-    if (/^237(69|65[5-9])/.test(cleanPhone)) return 'ORANGE_MOMO_CMR';
+    if (/^237(69|65[5-9])/.test(cleanPhone)) return 'ORANGE_CMR';
     return 'MTN_MOMO_CMR';
 };
 
-// PawaPay requires statementDescription to be 4-22 alphanumeric/space chars
+// PawaPay requires customerMessage / statementDescription to be 4-22 alphanumeric/space chars
 const sanitizeDescription = (description, fallback = 'Zamdey Payout') => {
     const cleaned = String(description || fallback)
         .replace(/[^a-zA-Z0-9 ]/g, ' ')
@@ -54,8 +60,8 @@ const sanitizeDescription = (description, fallback = 'Zamdey Payout') => {
 
 const extractFailureMessage = (data, fallback = 'PawaPay request failed') => {
     return (
-        data?.rejectionReason?.rejectionMessage ||
         data?.failureReason?.failureMessage ||
+        data?.rejectionReason?.rejectionMessage ||
         data?.message ||
         fallback
     );
@@ -65,10 +71,10 @@ const extractFailureMessage = (data, fallback = 'PawaPay request failed') => {
 // 1. DEPOSITS (PAY-INS: Customers paying for food)
 // ==========================================
 exports.initiateCharge = async (amount, phoneNumber, orderId, momoProvider = null) => {
-    const { token, baseUrl } = getConfig();
+    const { token, baseUrl, isV2 } = getConfig();
     const depositId = uuidv4();
     const cleanPhone = formatPhone(phoneNumber);
-    const correspondent = getCorrespondent(cleanPhone, momoProvider);
+    const provider = getProvider(cleanPhone, momoProvider);
     const roundedAmount = Math.round(Number(amount));
     const safeDesc = sanitizeDescription(`Zamdey Order ${String(orderId || '').substring(0, 8)}`, 'Zamdey Order');
 
@@ -85,26 +91,43 @@ exports.initiateCharge = async (amount, phoneNumber, orderId, momoProvider = nul
         return { success: true, status: 'SIMULATED', depositId };
     }
 
-    console.log(`🔌 PawaPay [DEPOSIT]: Charging ${roundedAmount} XAF via ${correspondent} for Order ${orderId} (${baseUrl})`);
+    console.log(`🔌 PawaPay [DEPOSIT]: Charging ${roundedAmount} XAF via ${provider} for Order ${orderId} (${baseUrl})`);
+
+    const payload = isV2
+        ? {
+            depositId,
+            amount: roundedAmount.toString(),
+            currency: "XAF",
+            payer: {
+                type: "MMO",
+                accountDetails: {
+                    phoneNumber: cleanPhone,
+                    provider
+                }
+            },
+            clientReferenceId: String(orderId || depositId).slice(0, 64),
+            customerMessage: safeDesc
+        }
+        : {
+            depositId,
+            amount: roundedAmount.toString(),
+            currency: "XAF",
+            country: "CMR",
+            correspondent: provider,
+            payer: {
+                type: "MSISDN",
+                address: {
+                    value: cleanPhone
+                }
+            },
+            customerTimestamp: new Date().toISOString(),
+            statementDescription: safeDesc
+        };
 
     try {
         const response = await axios.post(
             `${baseUrl}/deposits`,
-            {
-                depositId,
-                amount: roundedAmount.toString(),
-                currency: "XAF",
-                country: "CMR",
-                correspondent,
-                payer: {
-                    type: "MSISDN",
-                    address: {
-                        value: cleanPhone
-                    }
-                },
-                customerTimestamp: new Date().toISOString(),
-                statementDescription: safeDesc
-            },
+            payload,
             {
                 headers: {
                     'Authorization': `Bearer ${token}`,
@@ -153,10 +176,10 @@ exports.initiatePayout = async (
     description = 'Zamdey Payout',
     momoProvider = null
 ) => {
-    const { token, baseUrl } = getConfig();
+    const { token, baseUrl, isV2 } = getConfig();
     const payoutId = uuidv4();
     const cleanPhone = formatPhone(phoneNumber);
-    const correspondent = getCorrespondent(cleanPhone, momoProvider);
+    const provider = getProvider(cleanPhone, momoProvider);
     const roundedAmount = Math.round(Number(amount));
     const safeDesc = sanitizeDescription(description, 'Zamdey Payout');
 
@@ -173,26 +196,43 @@ exports.initiatePayout = async (
         return { success: true, status: 'SIMULATED', payoutId };
     }
 
-    console.log(`💸 PawaPay [PAYOUT]: Sending ${roundedAmount} XAF to ${cleanPhone} via ${correspondent} (Ref: ${payoutReference})`);
+    console.log(`💸 PawaPay [PAYOUT]: Sending ${roundedAmount} XAF to ${cleanPhone} via ${provider} (Ref: ${payoutReference})`);
+
+    const payload = isV2
+        ? {
+            payoutId,
+            amount: roundedAmount.toString(),
+            currency: "XAF",
+            recipient: {
+                type: "MMO",
+                accountDetails: {
+                    phoneNumber: cleanPhone,
+                    provider
+                }
+            },
+            clientReferenceId: String(payoutReference || payoutId).slice(0, 64),
+            customerMessage: safeDesc
+        }
+        : {
+            payoutId,
+            amount: roundedAmount.toString(),
+            currency: "XAF",
+            country: "CMR",
+            correspondent: provider,
+            recipient: {
+                type: "MSISDN",
+                address: {
+                    value: cleanPhone
+                }
+            },
+            customerTimestamp: new Date().toISOString(),
+            statementDescription: safeDesc
+        };
 
     try {
         const response = await axios.post(
             `${baseUrl}/payouts`,
-            {
-                payoutId,
-                amount: roundedAmount.toString(),
-                currency: "XAF",
-                country: "CMR",
-                correspondent,
-                recipient: {
-                    type: "MSISDN",
-                    address: {
-                        value: cleanPhone
-                    }
-                },
-                customerTimestamp: new Date().toISOString(),
-                statementDescription: safeDesc
-            },
+            payload,
             {
                 headers: {
                     'Authorization': `Bearer ${token}`,
@@ -231,6 +271,17 @@ exports.initiatePayout = async (
     }
 };
 
+// Helper to normalize both v2 ({ status: 'FOUND', data: { status: 'COMPLETED' } }) and v1 ([{ status: 'COMPLETED' }]) responses
+const extractTransactionRecord = (responseData) => {
+    if (Array.isArray(responseData)) {
+        return responseData[0] || null;
+    }
+    if (responseData && typeof responseData === 'object' && responseData.data) {
+        return responseData.data;
+    }
+    return responseData || null;
+};
+
 // ==========================================
 // 3. STATUS CHECK (Poll PawaPay Deposit & Payout Status)
 // ==========================================
@@ -255,7 +306,11 @@ exports.checkDepositStatus = async (depositId) => {
             }
         );
 
-        const record = Array.isArray(response.data) ? response.data[0] : response.data;
+        if (response.data?.status === 'NOT_FOUND') {
+            return { success: false, status: 'NOT_FOUND', error: 'Deposit not found on PawaPay' };
+        }
+
+        const record = extractTransactionRecord(response.data);
         const status = record?.status ? String(record.status).toUpperCase() : null;
 
         return {
@@ -293,7 +348,11 @@ exports.checkPayoutStatus = async (payoutId) => {
             }
         );
 
-        const record = Array.isArray(response.data) ? response.data[0] : response.data;
+        if (response.data?.status === 'NOT_FOUND') {
+            return { success: false, status: 'NOT_FOUND', error: 'Payout not found on PawaPay' };
+        }
+
+        const record = extractTransactionRecord(response.data);
         const status = record?.status ? String(record.status).toUpperCase() : null;
 
         return {
