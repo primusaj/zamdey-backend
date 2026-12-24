@@ -1,5 +1,6 @@
 const prisma = require('../utils/prisma');
 const { saveUploadedFile, resolveMediaUrl } = require('../utils/mediaStorage');
+const { parseStrictWholeXaf, normalizeMomoProvider } = require('../utils/validation');
 
 // ==========================================
 // 1. PUBLIC ROUTES (For Customer App)
@@ -223,6 +224,7 @@ exports.getDashboard = async (req, res) => {
 
 exports.updateOrderStatus = async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?.userId;
     const { id } = req.params;
     const { status } = req.body;
     
@@ -233,6 +235,26 @@ exports.updateOrderStatus = async (req, res) => {
         return res.status(403).json({ 
             error: `Vendors are not permitted to set status to ${status}. Allowed states: ${allowedVendorStatuses.join(', ')}` 
         });
+    }
+
+    const profile = await prisma.restaurantProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: 'Restaurant profile not found' });
+
+    const existingOrder = await prisma.order.findUnique({ where: { id } });
+    if (!existingOrder) return res.status(404).json({ message: 'Order not found' });
+
+    if (existingOrder.restaurant_id !== profile.id) {
+        return res.status(403).json({ message: 'Not authorized to update this order' });
+    }
+
+    if (['DELIVERED', 'CANCELLED'].includes(existingOrder.status)) {
+        return res.status(400).json({ message: `Cannot update an order that is already ${existingOrder.status}.` });
+    }
+
+    if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
+        if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
+            return res.status(400).json({ message: 'Cannot accept or prepare an order before payment is confirmed.' });
+        }
     }
 
     const order = await prisma.order.update({
@@ -302,14 +324,35 @@ exports.updateProfile = async (req, res) => {
         }
     }
 
-    let parsedTags = [];
-    try {
-        if (tags) {
-            parsedTags = JSON.parse(tags);
+    let parsedTags;
+    if (tags !== undefined) {
+        try {
+            if (Array.isArray(tags)) {
+                parsedTags = tags.map((t) => String(t).trim()).filter(Boolean);
+            } else if (typeof tags === 'string' && tags.trim()) {
+                const decoded = JSON.parse(tags);
+                if (Array.isArray(decoded)) {
+                    parsedTags = decoded.map((t) => String(t).trim()).filter(Boolean);
+                }
+            } else {
+                parsedTags = [];
+            }
+        } catch (e) {
+            console.log("Failed to parse tags string:", tags);
         }
-    } catch (e) {
-        console.log("Failed to parse tags string:", tags);
     }
+
+    const normalizedNumber = momo_number !== undefined
+        ? (momo_number ? String(momo_number).trim() : null)
+        : undefined;
+    const providerCheck = normalizeMomoProvider(momo_provider);
+    if (!providerCheck.valid) {
+        return res.status(400).json({ message: "Invalid MoMo provider. Use MTN or ORANGE." });
+    }
+    const resolvedProvider = normalizedNumber === null ? null : providerCheck.value;
+    const normalizedAccountName = momo_account_name !== undefined
+        ? (momo_account_name ? String(momo_account_name).trim() : null)
+        : undefined;
     
     const zoneUpdate = zone_id && zone_id.trim() !== "" 
         ? { connect: { id: zone_id } } 
@@ -328,10 +371,10 @@ exports.updateProfile = async (req, res) => {
           prep_time,
           operating_hours,
           minimum_order_value: minimum_order_value ? parseFloat(minimum_order_value) : undefined,
-          tags: parsedTags,
-          momo_number,           
-          momo_provider,         
-          momo_account_name      
+          ...(parsedTags !== undefined && { tags: parsedTags }),
+          ...(normalizedNumber !== undefined && { momo_number: normalizedNumber }),
+          ...(resolvedProvider !== undefined && { momo_provider: resolvedProvider }),
+          ...(normalizedAccountName !== undefined && { momo_account_name: normalizedAccountName })
       }
     });
     
@@ -567,10 +610,10 @@ exports.requestPayout = async (req, res) => {
   try {
     const userId = req.user.id || req.user.userId;
     const { amount } = req.body;
-    const reqAmount = Math.round(parseFloat(amount));
+    const reqAmount = parseStrictWholeXaf(amount);
 
-    if (!Number.isFinite(reqAmount) || reqAmount < 1000) {
-      return res.status(400).json({ message: "Minimum withdrawal is 1,000 XAF." });
+    if (!reqAmount || reqAmount < 1000) {
+      return res.status(400).json({ message: "Enter a whole XAF amount of at least 1,000 XAF." });
     }
 
     const profile = await prisma.restaurantProfile.findUnique({
@@ -581,6 +624,11 @@ exports.requestPayout = async (req, res) => {
 
     if (!profile.momo_number || !profile.momo_provider || !profile.momo_account_name) {
       return res.status(400).json({ message: "Please configure your MoMo details in Settings first." });
+    }
+
+    const providerCheck = normalizeMomoProvider(profile.momo_provider);
+    if (!providerCheck.valid || !providerCheck.value) {
+      return res.status(400).json({ message: "Please set a valid MoMo provider (MTN or ORANGE) in Settings first." });
     }
 
     const created = await prisma.$transaction(async (tx) => {
@@ -597,6 +645,9 @@ exports.requestPayout = async (req, res) => {
           restaurant_id: profile.id,
           amount: reqAmount,
           status: 'PENDING',
+          momo_number: String(profile.momo_number).trim(),
+          momo_provider: providerCheck.value,
+          momo_account_name: String(profile.momo_account_name).trim(),
         },
       });
     });

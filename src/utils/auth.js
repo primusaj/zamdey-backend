@@ -1,7 +1,7 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_zamdey_key_123';
+const { getJwtSecret } = require('./jwtSecret');
 
 // 1. Hash Password (Registration)
 const hashPassword = async (password) => {
@@ -23,14 +23,14 @@ const generateToken = (user) => {
       role: user.role,
       restaurant_id: user.restaurant ? user.restaurant.id : null 
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: '30d' } // Token lasts 30 days
   );
 };
 
 // 4. Verify Token (Middleware)
 const verifyToken = (token) => {
-  return jwt.verify(token, JWT_SECRET);
+  return jwt.verify(token, getJwtSecret());
 };
 
 module.exports = { hashPassword, comparePassword, generateToken, verifyToken };

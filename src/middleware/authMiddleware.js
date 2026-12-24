@@ -1,6 +1,5 @@
 const jwt = require('jsonwebtoken');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_key_123';
+const { getJwtSecret } = require('../utils/jwtSecret');
 
 // ==========================================
 // 🛡️ WORKFLOW 1: STRICT AUTHENTICATION CHECK
@@ -14,7 +13,15 @@ exports.verifyToken = (req, res, next) => {
 
   const token = authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
 
-  jwt.verify(token, JWT_SECRET, (err, decoded) => {
+  let secret;
+  try {
+    secret = getJwtSecret();
+  } catch (err) {
+    console.error('❌ Auth configuration error:', err.message);
+    return res.status(500).json({ success: false, message: 'Server authentication misconfigured' });
+  }
+
+  jwt.verify(token, secret, (err, decoded) => {
     if (err) {
       return res.status(401).json({ success: false, message: 'Unauthorized or expired token' });
     }
@@ -60,7 +67,14 @@ exports.optionalAuth = (req, res, next) => {
 
   const token = authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
 
-  jwt.verify(token, JWT_SECRET, (err, decoded) => {
+  let secret;
+  try {
+    secret = getJwtSecret();
+  } catch {
+    return next();
+  }
+
+  jwt.verify(token, secret, (err, decoded) => {
     // If the token is valid, attach the user. If it's expired/bad, ignore it and treat as guest.
     if (!err) {
       req.user = decoded;

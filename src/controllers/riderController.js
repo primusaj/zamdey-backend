@@ -1,4 +1,5 @@
 const prisma = require('../utils/prisma');
+const { parseStrictWholeXaf, normalizeMomoProvider } = require('../utils/validation');
 
 // ==========================================
 // 0. GET PROFILE
@@ -257,14 +258,23 @@ exports.updateMomoDetails = async (req, res) => {
     const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
     if (!profile) return res.status(404).json({ message: "Rider profile not found" });
 
+    const normalizedNumber = momo_number !== undefined
+      ? (momo_number ? String(momo_number).trim() : null)
+      : undefined;
+    const providerCheck = normalizeMomoProvider(momo_provider);
+    if (!providerCheck.valid) {
+      return res.status(400).json({ message: "Invalid MoMo provider. Use MTN or ORANGE." });
+    }
+    const resolvedProvider = normalizedNumber === null ? null : providerCheck.value;
+
     const updated = await prisma.riderProfile.update({
       where: { id: profile.id },
       data: {
-        ...(momo_provider !== undefined && {
-          momo_provider: momo_provider ? String(momo_provider).trim().toUpperCase() : null
+        ...(resolvedProvider !== undefined && {
+          momo_provider: resolvedProvider
         }),
-        ...(momo_number !== undefined && {
-          momo_number: momo_number ? String(momo_number).trim() : null
+        ...(normalizedNumber !== undefined && {
+          momo_number: normalizedNumber
         }),
         ...(momo_account_name !== undefined && {
           momo_account_name: momo_account_name ? String(momo_account_name).trim() : null
@@ -307,10 +317,10 @@ exports.requestPayout = async (req, res) => {
   try {
     const userId = req.user.id || req.user.userId;
     const { amount } = req.body;
-    const reqAmount = Math.round(parseFloat(amount));
+    const reqAmount = parseStrictWholeXaf(amount);
 
-    if (!Number.isFinite(reqAmount) || reqAmount < 1000) {
-      return res.status(400).json({ message: "Minimum withdrawal is 1,000 XAF." });
+    if (!reqAmount || reqAmount < 1000) {
+      return res.status(400).json({ message: "Enter a whole XAF amount of at least 1,000 XAF." });
     }
 
     const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
@@ -318,6 +328,11 @@ exports.requestPayout = async (req, res) => {
 
     if (!profile.momo_number || !profile.momo_provider || !profile.momo_account_name) {
       return res.status(400).json({ message: "Please configure your MoMo details in Settings first." });
+    }
+
+    const providerCheck = normalizeMomoProvider(profile.momo_provider);
+    if (!providerCheck.valid || !providerCheck.value) {
+      return res.status(400).json({ message: "Please set a valid MoMo provider (MTN or ORANGE) in Settings first." });
     }
 
     const created = await prisma.$transaction(async (tx) => {
@@ -333,7 +348,10 @@ exports.requestPayout = async (req, res) => {
           requester_type: 'RIDER',
           rider_id: profile.id,
           amount: reqAmount,
-          status: 'PENDING'
+          status: 'PENDING',
+          momo_number: String(profile.momo_number).trim(),
+          momo_provider: providerCheck.value,
+          momo_account_name: String(profile.momo_account_name).trim()
         }
       });
     });

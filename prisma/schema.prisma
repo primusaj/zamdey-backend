@@ -56,6 +56,7 @@ enum PayoutRequestStatus {
 enum PayoutRequesterType {
   RESTAURANT
   RIDER
+  PLATFORM
 }
 
 enum RiderStatus {
@@ -313,7 +314,7 @@ model Order {
   customer_location     String?
   
   // 🚚 Rider Mission Verification
-  delivery_otp          String?           @unique 
+  delivery_otp          String?
   delivery_instructions String?        
   
   // ⏱️ OPERATION FLEETPULSE: SLA Timers
@@ -376,6 +377,9 @@ model PayoutRequest {
   amount            Float
   status            PayoutRequestStatus @default(PENDING)
   pawapay_reference String?             @unique
+  momo_number       String?
+  momo_provider     String?
+  momo_account_name String?
   created_at        DateTime            @default(now())
   processed_at      DateTime?
 }

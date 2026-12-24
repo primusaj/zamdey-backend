@@ -1,40 +1,7 @@
 const express = require('express');
 const router = express.Router();
-const jwt = require('jsonwebtoken');
 const orderController = require('../controllers/orderController');
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_key_123';
-
-// ==========================================
-// 🛡️ 1. INLINED STRICT AUTH
-// ==========================================
-const strictAuth = (req, res, next) => {
-    const authHeader = req.headers['authorization'];
-    if (!authHeader) return res.status(403).json({ success: false, message: 'No token provided' });
-
-    const token = authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
-
-    jwt.verify(token, JWT_SECRET, (err, decoded) => {
-        if (err) return res.status(401).json({ success: false, message: 'Unauthorized or expired token' });
-        req.user = decoded;
-        next();
-    });
-};
-
-// ==========================================
-// 🔓 2. INLINED OPTIONAL AUTH
-// ==========================================
-const optionalAuth = (req, res, next) => {
-    const authHeader = req.headers['authorization'];
-    if (!authHeader) return next();
-
-    const token = authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
-
-    jwt.verify(token, JWT_SECRET, (err, decoded) => {
-        if (!err) req.user = decoded;
-        next();
-    });
-};
+const { verifyToken: strictAuth, optionalAuth } = require('../middleware/authMiddleware');
 
 // ==========================================
 // 🛠️ 3. THE TITANIUM CRASH PREVENTER

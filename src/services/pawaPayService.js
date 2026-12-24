@@ -1,4 +1,5 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
 
 // 🔐 PAWAPAY CONFIG
@@ -32,6 +33,39 @@ const formatPhone = (phone) => {
     }
     return cleanPhone;
 };
+
+const isValidCameroonPhone = (phone) => /^237[26]\d{8}$/.test(formatPhone(phone));
+const isTokenConfigured = () => Boolean((process.env.PAWAPAY_TOKEN || '').trim());
+
+const verifyWebhookSignature = (rawBody, signatureHeader) => {
+    const webhookSecret = (process.env.PAWAPAY_WEBHOOK_SECRET || '').trim();
+    if (!webhookSecret) return { enforced: false, valid: true };
+    if (!signatureHeader || typeof signatureHeader !== 'string') {
+        return { enforced: true, valid: false };
+    }
+
+    const expectedHex = crypto
+        .createHmac('sha256', webhookSecret)
+        .update(rawBody || '')
+        .digest('hex');
+
+    const provided = signatureHeader.trim().replace(/^sha256=/i, '');
+    const expectedBuf = Buffer.from(expectedHex, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (expectedBuf.length !== providedBuf.length) {
+        return { enforced: true, valid: false };
+    }
+
+    return {
+        enforced: true,
+        valid: crypto.timingSafeEqual(expectedBuf, providedBuf)
+    };
+};
+
+exports.formatPhone = formatPhone;
+exports.isValidCameroonPhone = isValidCameroonPhone;
+exports.isTokenConfigured = isTokenConfigured;
+exports.verifyWebhookSignature = verifyWebhookSignature;
 
 // 🛠️ HELPER: Determine Provider / Correspondent (Cameroon MTN or Orange)
 // PawaPay Cameroon codes: MTN_MOMO_CMR and ORANGE_CMR
@@ -78,8 +112,8 @@ exports.initiateCharge = async (amount, phoneNumber, orderId, momoProvider = nul
     const roundedAmount = Math.round(Number(amount));
     const safeDesc = sanitizeDescription(`Zamdey Order ${String(orderId || '').substring(0, 8)}`, 'Zamdey Order');
 
-    if (!cleanPhone || cleanPhone.length < 11 || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
-        return { success: false, error: 'Invalid deposit phone number or amount' };
+    if (!/^237[26]\d{8}$/.test(cleanPhone) || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+        return { success: false, error: 'Invalid Cameroon mobile money phone number or amount' };
     }
 
     if (!token) {
@@ -183,8 +217,8 @@ exports.initiatePayout = async (
     const roundedAmount = Math.round(Number(amount));
     const safeDesc = sanitizeDescription(description, 'Zamdey Payout');
 
-    if (!cleanPhone || cleanPhone.length < 11 || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
-        return { success: false, error: 'Invalid payout phone number or amount' };
+    if (!/^237[26]\d{8}$/.test(cleanPhone) || !Number.isFinite(roundedAmount) || roundedAmount <= 0) {
+        return { success: false, error: 'Invalid Cameroon mobile money phone number or amount' };
     }
 
     if (!token) {

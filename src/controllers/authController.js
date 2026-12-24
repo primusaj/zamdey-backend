@@ -3,6 +3,7 @@ const { ensureSchema } = require('../utils/ensureSchema');
 const { saveUploadedFile } = require('../utils/mediaStorage');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { getJwtSecret } = require('../utils/jwtSecret');
 
 // 🚨 INJECTED FOR ADMIN ALERTS
 const notificationService = require('../services/notificationService'); 
@@ -32,7 +33,7 @@ const withRetry = async (fn, retries = 3) => {
 };
 
 const generateToken = (id, role, email) => {
-  return jwt.sign({ id, role, email }, process.env.JWT_SECRET || 'super_secret_key_123', { expiresIn: '30d' });
+  return jwt.sign({ id, role, email }, getJwtSecret(), { expiresIn: '30d' });
 };
 
 const parseSavedAddresses = (raw) => {

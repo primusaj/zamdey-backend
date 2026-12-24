@@ -9,9 +9,10 @@ const DDL_STATEMENTS = [
   `DO $$
   BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'PayoutRequesterType') THEN
-      CREATE TYPE "PayoutRequesterType" AS ENUM ('RESTAURANT', 'RIDER');
+      CREATE TYPE "PayoutRequesterType" AS ENUM ('RESTAURANT', 'RIDER', 'PLATFORM');
     END IF;
   END $$;`,
+  `ALTER TYPE "PayoutRequesterType" ADD VALUE IF NOT EXISTS 'PLATFORM';`,
   `DO $$
   BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'SupportTicketStatus') THEN
@@ -26,6 +27,11 @@ const DDL_STATEMENTS = [
   `ALTER TABLE "PayoutRequest" ALTER COLUMN "restaurant_id" DROP NOT NULL;`,
   `ALTER TABLE "PayoutRequest" ADD COLUMN IF NOT EXISTS "rider_id" TEXT;`,
   `ALTER TABLE "PayoutRequest" ADD COLUMN IF NOT EXISTS "pawapay_reference" TEXT;`,
+  `ALTER TABLE "PayoutRequest" ADD COLUMN IF NOT EXISTS "momo_number" TEXT;`,
+  `ALTER TABLE "PayoutRequest" ADD COLUMN IF NOT EXISTS "momo_provider" TEXT;`,
+  `ALTER TABLE "PayoutRequest" ADD COLUMN IF NOT EXISTS "momo_account_name" TEXT;`,
+  `ALTER TABLE "Order" DROP CONSTRAINT IF EXISTS "Order_delivery_otp_key";`,
+  `DROP INDEX IF EXISTS "Order_delivery_otp_key";`,
   `DO $$
   BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'PayoutRequest_rider_id_fkey') THEN

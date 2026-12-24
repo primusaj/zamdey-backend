@@ -3,6 +3,7 @@ const { resolveMediaUrl } = require('../utils/mediaStorage');
 const bcrypt = require('bcryptjs');
 const pawaPayService = require('../services/pawaPayService'); // 🚀 INJECTED PAWAPAY SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
+const { parseStrictWholeXaf, normalizeMomoProvider } = require('../utils/validation');
 
 // ==========================================
 // 📊 1. ANALYTICS & FINANCES DASHBOARDS
@@ -16,9 +17,9 @@ exports.getAnalytics = async (req, res) => {
       _sum: { platform_profit: true, total_amount: true }
     });
 
-    // 2. Pending Payouts from Vendor Payout Requests
+    // 2. Pending & Processing Payouts from Payout Requests
     const pendingPayouts = await prisma.payoutRequest.aggregate({
-      where: { status: 'PENDING' },
+      where: { status: { in: ['PENDING', 'PROCESSING'] } },
       _sum: { amount: true }
     });
 
@@ -65,7 +66,7 @@ exports.getAnalytics = async (req, res) => {
 // Master Financial Ledger & Vendor/Rider Payout Queues (For Finances.jsx)
 exports.getFinancesOverview = async (req, res) => {
   try {
-    const [ledger, systemPayouts, pendingRequests, payoutHistory] = await Promise.all([
+    const [ledger, systemPayouts, inFlightPlatformPayouts, pendingRequests, payoutHistory] = await Promise.all([
       prisma.order.aggregate({
         where: { status: 'DELIVERED' },
         _sum: { total_amount: true, platform_profit: true, rider_profit: true }
@@ -74,8 +75,12 @@ exports.getFinancesOverview = async (req, res) => {
         where: { is_system_money: true, type: 'PAYOUT' },
         _sum: { amount: true }
       }),
+      prisma.payoutRequest.aggregate({
+        where: { requester_type: 'PLATFORM', status: 'PROCESSING' },
+        _sum: { amount: true }
+      }),
       prisma.payoutRequest.findMany({
-        where: { status: 'PENDING' },
+        where: { status: { in: ['PENDING', 'PROCESSING'] } },
         orderBy: { created_at: 'desc' },
         include: {
           restaurant: {
@@ -114,16 +119,17 @@ exports.getFinancesOverview = async (req, res) => {
     ]);
 
     const vendorRequests = pendingRequests.filter(
-      (r) => r.requester_type === 'RESTAURANT' || (r.restaurant_id && !r.rider_id)
+      (r) => r.requester_type === 'RESTAURANT' || (!r.requester_type && r.restaurant_id && !r.rider_id)
     );
     const riderRequests = pendingRequests.filter(
-      (r) => r.requester_type === 'RIDER' || Boolean(r.rider_id)
+      (r) => r.requester_type === 'RIDER' || (!r.requester_type && Boolean(r.rider_id))
     );
+    const platformRequests = pendingRequests.filter((r) => r.requester_type === 'PLATFORM');
 
     const pendingVendorTotal = vendorRequests.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
     const pendingRiderTotal = riderRequests.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
     const netRevenue = ledger._sum.platform_profit || 0;
-    const withdrawnTotal = systemPayouts._sum.amount || 0;
+    const withdrawnTotal = (systemPayouts._sum.amount || 0) + (inFlightPlatformPayouts._sum.amount || 0);
 
     res.json({
       gross_revenue: ledger._sum.total_amount || 0,
@@ -134,6 +140,7 @@ exports.getFinancesOverview = async (req, res) => {
       pending_rider_payouts: pendingRiderTotal,
       vendor_requests: vendorRequests,
       rider_requests: riderRequests,
+      platform_requests: platformRequests,
       payout_history: payoutHistory
     });
   } catch (error) {
@@ -629,6 +636,13 @@ exports.deleteRider = async (req, res) => {
         if (!profile) return res.status(404).json({ message: "Rider not found" });
 
         await prisma.$transaction(async (tx) => {
+            const activePayouts = await tx.payoutRequest.count({
+                where: { rider_id: profile.id, status: { in: ['PENDING', 'PROCESSING'] } }
+            });
+            if (activePayouts > 0) {
+                throw new Error('ACTIVE_PAYOUTS');
+            }
+
             await tx.order.updateMany({
                 where: {
                     rider_id: profile.id,
@@ -663,6 +677,11 @@ exports.deleteRider = async (req, res) => {
 
         res.json({ success: true, message: "Deleted successfully" });
     } catch (error) {
+        if (error.message === 'ACTIVE_PAYOUTS') {
+            return res.status(409).json({
+                message: "Cannot delete this rider while they have PENDING or PROCESSING payouts."
+            });
+        }
         console.error("Delete Rider Error:", error);
         res.status(500).json({ message: "Delete failed" });
     }
@@ -677,6 +696,13 @@ exports.deleteRestaurant = async (req, res) => {
         if (!profile) return res.status(404).json({ message: "Restaurant not found" });
 
         await prisma.$transaction(async (tx) => {
+            const activePayouts = await tx.payoutRequest.count({
+                where: { restaurant_id: profile.id, status: { in: ['PENDING', 'PROCESSING'] } }
+            });
+            if (activePayouts > 0) {
+                throw new Error('ACTIVE_PAYOUTS');
+            }
+
             const [orders, menuItems] = await Promise.all([
                 tx.order.findMany({
                     where: { restaurant_id: profile.id },
@@ -710,6 +736,11 @@ exports.deleteRestaurant = async (req, res) => {
 
         res.json({ success: true, message: "Deleted successfully" });
     } catch (error) {
+        if (error.message === 'ACTIVE_PAYOUTS') {
+            return res.status(409).json({
+                message: "Cannot delete this restaurant while it has PENDING or PROCESSING payouts."
+            });
+        }
         console.error("Delete Restaurant Error:", error);
         res.status(500).json({ message: "Delete failed" });
     }
@@ -728,12 +759,42 @@ exports.processRiderPayouts = async (req, res) => {
       if (riders.length === 0) return res.status(400).json({ message: "No riders currently require payouts." });
 
       let successful = 0;
+      let processing = 0;
       let failed = 0;
       const io = req.app.get('socketio');
 
       for (const rider of riders) {
           const payoutAmount = Math.floor(rider.wallet_balance || 0);
-          if (payoutAmount <= 0 || !rider.momo_number) {
+          const providerCheck = normalizeMomoProvider(rider.momo_provider);
+          if (payoutAmount <= 0 || !rider.momo_number || !pawaPayService.isValidCameroonPhone(rider.momo_number) || !providerCheck.valid) {
+              failed++;
+              continue;
+          }
+
+          let payoutRequest;
+          try {
+              payoutRequest = await prisma.$transaction(async (tx) => {
+                  const debited = await tx.riderProfile.updateMany({
+                      where: { id: rider.id, wallet_balance: { gte: payoutAmount } },
+                      data: { wallet_balance: { decrement: payoutAmount } }
+                  });
+                  if (debited.count === 0) {
+                      throw new Error('INSUFFICIENT_FUNDS');
+                  }
+                  return tx.payoutRequest.create({
+                      data: {
+                          requester_type: 'RIDER',
+                          rider_id: rider.id,
+                          amount: payoutAmount,
+                          status: 'PROCESSING',
+                          momo_number: String(rider.momo_number).trim(),
+                          momo_provider: providerCheck.value || null,
+                          momo_account_name: rider.momo_account_name ? String(rider.momo_account_name).trim() : null
+                      }
+                  });
+              });
+          } catch (debitErr) {
+              console.error(`Batch debit failed for Rider ${rider.id}:`, debitErr.message);
               failed++;
               continue;
           }
@@ -742,52 +803,87 @@ exports.processRiderPayouts = async (req, res) => {
           const payoutResult = await pawaPayService.initiatePayout(
               payoutAmount,
               rider.momo_number,
-              `RIDER_${rider.id.substring(0, 8)}`,
+              `RIDER_${payoutRequest.id.substring(0, 8)}`,
               'Zamdey Fleet Pay',
-              rider.momo_provider
+              providerCheck.value
           );
 
-          if (payoutResult.success) {
-              try {
-                  await prisma.$transaction(async (tx) => {
-                      const debited = await tx.riderProfile.updateMany({
-                          where: { id: rider.id, wallet_balance: { gte: payoutAmount } },
-                          data: { wallet_balance: { decrement: payoutAmount } }
-                      });
-                      if (debited.count === 0) {
-                          throw new Error('INSUFFICIENT_FUNDS');
-                      }
-                      await tx.transaction.create({
-                          data: {
-                              amount: payoutAmount,
-                              type: 'PAYOUT',
-                              description: 'Zamdey Fleet Pay',
-                              rider_id: rider.id,
-                              is_system_money: false
-                          }
-                      });
+          if (!payoutResult.success) {
+              await prisma.$transaction(async (tx) => {
+                  const cancelled = await tx.payoutRequest.updateMany({
+                      where: { id: payoutRequest.id, status: 'PROCESSING' },
+                      data: { status: 'CANCELLED', processed_at: new Date() }
                   });
-                  successful++;
-
-                  // 🔔 NOTIFICATION: Alert the Rider of the Payout
-                  await notificationService.sendNotification({
-                      userId: rider.user_id,
-                      title: "Payroll Processed 💸",
-                      body: `Your earnings of ${payoutAmount.toLocaleString()} XAF have been securely sent to your Mobile Money account!`,
-                      type: "PAYOUT_UPDATE",
-                      io: io
-                  });
-              } catch (txErr) {
-                  console.error(`Batch ledger update failed for Rider ${rider.id}:`, txErr.message);
-                  failed++;
-              }
-          } else {
+                  if (cancelled.count > 0) {
+                      await tx.riderProfile.update({
+                          where: { id: rider.id },
+                          data: { wallet_balance: { increment: payoutAmount } }
+                      });
+                  }
+              }).catch(() => {});
               console.error(`Payout Failed for Rider ${rider.id}:`, payoutResult.error);
               failed++;
+              continue;
+          }
+
+          if (payoutResult.status === 'SIMULATED') {
+              const completed = await prisma.$transaction(async (tx) => {
+                  const reqUpdated = await tx.payoutRequest.update({
+                      where: { id: payoutRequest.id },
+                      data: {
+                          status: 'COMPLETED',
+                          pawapay_reference: payoutResult.payoutId,
+                          processed_at: new Date()
+                      }
+                  });
+                  await tx.transaction.create({
+                      data: {
+                          amount: payoutAmount,
+                          type: 'PAYOUT',
+                          description: `Zamdey Fleet Pay (PawaPay: ${payoutResult.payoutId})`,
+                          rider_id: rider.id,
+                          is_system_money: false
+                      }
+                  });
+                  return reqUpdated;
+              });
+              successful++;
+              io?.to(`rider_${rider.user_id}`).emit('payout_updated', completed);
+              io?.to(`rider_${rider.id}`).emit('payout_updated', completed);
+              await notificationService.sendNotification({
+                  userId: rider.user_id,
+                  title: "Payroll Processed 💸",
+                  body: `Your earnings of ${payoutAmount.toLocaleString()} XAF have been sent to your Mobile Money account!`,
+                  type: "PAYOUT_UPDATE",
+                  targetId: payoutRequest.id,
+                  io: io
+              });
+          } else {
+              const inFlight = await prisma.payoutRequest.update({
+                  where: { id: payoutRequest.id },
+                  data: { pawapay_reference: payoutResult.payoutId }
+              });
+              processing++;
+              successful++;
+              io?.to(`rider_${rider.user_id}`).emit('payout_updated', inFlight);
+              io?.to(`rider_${rider.id}`).emit('payout_updated', inFlight);
+              await notificationService.sendNotification({
+                  userId: rider.user_id,
+                  title: "Payroll Processing ⏳",
+                  body: `Your payout of ${payoutAmount.toLocaleString()} XAF is being sent to your Mobile Money account.`,
+                  type: "PAYOUT_UPDATE",
+                  targetId: payoutRequest.id,
+                  io: io
+              });
           }
       }
 
-      res.json({ success: true, message: `Payroll processed: ${successful} paid, ${failed} failed.` });
+      res.json({
+          success: true,
+          message: processing > 0
+              ? `Payroll initiated: ${processing} processing, ${failed} failed.`
+              : `Payroll processed: ${successful} paid, ${failed} failed.`
+      });
   } catch (error) {
       console.error("Rider payroll processing failed:", error);
       res.status(500).json({ message: "Rider payroll processing failed" });
@@ -798,7 +894,7 @@ exports.processRiderPayouts = async (req, res) => {
 exports.processSingleRiderPayout = async (req, res) => {
   try {
       const { id } = req.params;
-      const { amount, paymentMethod, referenceNote } = req.body;
+      const { amount, paymentMethod, referenceNote, momo_provider } = req.body;
 
       let rider = await prisma.riderProfile.findUnique({ where: { id }, include: { user: true } });
       if (!rider) {
@@ -806,37 +902,88 @@ exports.processSingleRiderPayout = async (req, res) => {
       }
       if (!rider) return res.status(404).json({ message: "Rider not found." });
 
-      const reqAmount = Math.round(parseFloat(amount));
-      if (!Number.isFinite(reqAmount) || reqAmount < 500) {
-          return res.status(400).json({ message: "Minimum rider payout is 500 XAF." });
+      const reqAmount = parseStrictWholeXaf(amount);
+      if (!reqAmount || reqAmount < 500) {
+          return res.status(400).json({ message: "Enter a whole XAF amount of at least 500 XAF." });
       }
       if (reqAmount > (rider.wallet_balance || 0)) {
           return res.status(400).json({ message: `Insufficient balance. Available: ${Math.floor(rider.wallet_balance || 0)} XAF` });
       }
 
       const method = String(paymentMethod || 'MOMO').trim().toUpperCase();
-      let pawapayId = null;
+      const io = req.app.get('socketio');
 
-      if (method !== 'CASH') {
-          if (!rider.momo_number) {
-              return res.status(400).json({ message: "Rider has no MoMo number configured." });
-          }
+      if (method === 'CASH') {
+          const result = await prisma.$transaction(async (tx) => {
+              const debited = await tx.riderProfile.updateMany({
+                  where: { id: rider.id, wallet_balance: { gte: reqAmount } },
+                  data: { wallet_balance: { decrement: reqAmount } }
+              });
+              if (debited.count === 0) {
+                  throw new Error('INSUFFICIENT_FUNDS');
+              }
 
-          const payoutResult = await pawaPayService.initiatePayout(
-              reqAmount,
-              rider.momo_number,
-              `RIDER_${rider.id.substring(0, 8)}`,
-              'Zamdey Rider Pay',
-              rider.momo_provider
-          );
+              const requestRecord = await tx.payoutRequest.create({
+                  data: {
+                      requester_type: 'RIDER',
+                      rider_id: rider.id,
+                      amount: reqAmount,
+                      status: 'COMPLETED',
+                      processed_at: new Date(),
+                      momo_number: rider.momo_number || null,
+                      momo_provider: rider.momo_provider || null,
+                      momo_account_name: rider.momo_account_name || null
+                  }
+              });
 
-          if (!payoutResult.success) {
-              return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
-          }
-          pawapayId = payoutResult.payoutId;
+              const txLog = await tx.transaction.create({
+                  data: {
+                      amount: reqAmount,
+                      type: 'PAYOUT',
+                      description: referenceNote
+                          ? `Rider settlement (CASH): ${referenceNote}`
+                          : `Rider settlement (CASH)`,
+                      rider_id: rider.id,
+                      is_system_money: false
+                  }
+              });
+
+              return { requestRecord, txLog };
+          });
+
+          io?.to(`rider_${rider.user_id}`).emit('payout_updated', result.requestRecord);
+          io?.to(`rider_${rider.id}`).emit('payout_updated', result.requestRecord);
+
+          await notificationService.sendNotification({
+              userId: rider.user_id,
+              title: "Payout Processed 💸",
+              body: `${reqAmount.toLocaleString()} XAF has been settled (CASH) from your rider wallet.`,
+              type: "PAYOUT_UPDATE",
+              targetId: result.requestRecord.id,
+              io: io
+          });
+
+          return res.json({
+              success: true,
+              message: `Successfully settled ${reqAmount.toLocaleString()} XAF for ${rider.user?.full_name || 'Rider'}.`,
+              payoutId: null,
+              request: result.requestRecord,
+              transaction: result.txLog
+          });
       }
 
-      const txLog = await prisma.$transaction(async (tx) => {
+      if (!rider.momo_number || !pawaPayService.isValidCameroonPhone(rider.momo_number)) {
+          return res.status(400).json({ message: "Rider has no valid Cameroon MoMo number configured." });
+      }
+
+      const explicitProviderCheck = normalizeMomoProvider(momo_provider !== undefined ? momo_provider : rider.momo_provider);
+      if (!explicitProviderCheck.valid) {
+          return res.status(400).json({ message: "Invalid MoMo provider. Select MTN or ORANGE." });
+      }
+      const selectedProvider = explicitProviderCheck.value;
+
+      // Atomically debit wallet and record PROCESSING payout request BEFORE calling PawaPay
+      const payoutRequest = await prisma.$transaction(async (tx) => {
           const debited = await tx.riderProfile.updateMany({
               where: { id: rider.id, wallet_balance: { gte: reqAmount } },
               data: { wallet_balance: { decrement: reqAmount } }
@@ -845,33 +992,114 @@ exports.processSingleRiderPayout = async (req, res) => {
               throw new Error('INSUFFICIENT_FUNDS');
           }
 
-          return tx.transaction.create({
+          return tx.payoutRequest.create({
               data: {
-                  amount: reqAmount,
-                  type: 'PAYOUT',
-                  description: referenceNote
-                      ? `Rider settlement (${method}): ${referenceNote}`
-                      : `Rider settlement (${method})${pawapayId ? ` [${pawapayId}]` : ''}`,
+                  requester_type: 'RIDER',
                   rider_id: rider.id,
-                  is_system_money: false
+                  amount: reqAmount,
+                  status: 'PROCESSING',
+                  momo_number: String(rider.momo_number).trim(),
+                  momo_provider: selectedProvider || null,
+                  momo_account_name: rider.momo_account_name ? String(rider.momo_account_name).trim() : null
               }
           });
       });
 
-      const io = req.app.get('socketio');
+      const payoutResult = await pawaPayService.initiatePayout(
+          reqAmount,
+          rider.momo_number,
+          `RIDER_${payoutRequest.id.substring(0, 8)}`,
+          referenceNote ? String(referenceNote).slice(0, 22) : 'Zamdey Rider Pay',
+          selectedProvider
+      );
+
+      if (!payoutResult.success) {
+          await prisma.$transaction(async (tx) => {
+              const cancelled = await tx.payoutRequest.updateMany({
+                  where: { id: payoutRequest.id, status: 'PROCESSING' },
+                  data: { status: 'CANCELLED', processed_at: new Date() }
+              });
+              if (cancelled.count > 0) {
+                  await tx.riderProfile.update({
+                      where: { id: rider.id },
+                      data: { wallet_balance: { increment: reqAmount } }
+                  });
+              }
+          }).catch(() => {});
+
+          return res.status(502).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+      }
+
+      if (payoutResult.status === 'SIMULATED') {
+          const result = await prisma.$transaction(async (tx) => {
+              const requestRecord = await tx.payoutRequest.update({
+                  where: { id: payoutRequest.id },
+                  data: {
+                      status: 'COMPLETED',
+                      pawapay_reference: payoutResult.payoutId,
+                      processed_at: new Date()
+                  }
+              });
+
+              const txLog = await tx.transaction.create({
+                  data: {
+                      amount: reqAmount,
+                      type: 'PAYOUT',
+                      description: referenceNote
+                          ? `Rider settlement (${method}): ${referenceNote} [${payoutResult.payoutId}]`
+                          : `Rider settlement (${method}) [${payoutResult.payoutId}]`,
+                      rider_id: rider.id,
+                      is_system_money: false
+                  }
+              });
+
+              return { requestRecord, txLog };
+          });
+
+          io?.to(`rider_${rider.user_id}`).emit('payout_updated', result.requestRecord);
+          io?.to(`rider_${rider.id}`).emit('payout_updated', result.requestRecord);
+
+          await notificationService.sendNotification({
+              userId: rider.user_id,
+              title: "Payout Processed 💸",
+              body: `${reqAmount.toLocaleString()} XAF has been settled (${method}) from your rider wallet.`,
+              type: "PAYOUT_UPDATE",
+              targetId: result.requestRecord.id,
+              io: io
+          });
+
+          return res.json({
+              success: true,
+              message: `Successfully settled ${reqAmount.toLocaleString()} XAF for ${rider.user?.full_name || 'Rider'}.`,
+              payoutId: payoutResult.payoutId,
+              request: result.requestRecord,
+              transaction: result.txLog
+          });
+      }
+
+      const inFlight = await prisma.payoutRequest.update({
+          where: { id: payoutRequest.id },
+          data: { pawapay_reference: payoutResult.payoutId }
+      });
+
+      io?.to(`rider_${rider.user_id}`).emit('payout_updated', inFlight);
+      io?.to(`rider_${rider.id}`).emit('payout_updated', inFlight);
+
       await notificationService.sendNotification({
           userId: rider.user_id,
-          title: "Payout Processed 💸",
-          body: `${reqAmount.toLocaleString()} XAF has been settled (${method}) from your rider wallet.`,
+          title: "Payout Processing ⏳",
+          body: `Your transfer of ${reqAmount.toLocaleString()} XAF via Mobile Money is processing.`,
           type: "PAYOUT_UPDATE",
+          targetId: inFlight.id,
           io: io
       });
 
       res.json({
           success: true,
-          message: `Successfully settled ${reqAmount.toLocaleString()} XAF for ${rider.user?.full_name || 'Rider'}.`,
-          payoutId: pawapayId,
-          transaction: txLog
+          status: 'PROCESSING',
+          message: `Payout of ${reqAmount.toLocaleString()} XAF submitted to PawaPay and is processing.`,
+          payoutId: payoutResult.payoutId,
+          request: inFlight
       });
   } catch (error) {
       if (error.message === 'INSUFFICIENT_FUNDS') {
@@ -907,8 +1135,16 @@ exports.approveVendorPayout = async (req, res) => {
           return res.status(404).json({ message: `${isRider ? 'Rider' : 'Restaurant'} profile not found.` });
       }
 
-      if (!party.momo_number) {
-          return res.status(400).json({ message: `${isRider ? 'Rider' : 'Restaurant'} has no MoMo number configured.` });
+      const destinationNumber = request.momo_number || party.momo_number;
+      const destinationProviderRaw = request.momo_provider || party.momo_provider;
+
+      if (!destinationNumber || !pawaPayService.isValidCameroonPhone(destinationNumber)) {
+          return res.status(400).json({ message: `${isRider ? 'Rider' : 'Restaurant'} has no valid Cameroon MoMo number configured.` });
+      }
+
+      const providerCheck = normalizeMomoProvider(destinationProviderRaw);
+      if (!providerCheck.valid) {
+          return res.status(400).json({ message: `${isRider ? 'Rider' : 'Restaurant'} has an invalid MoMo provider configured.` });
       }
 
       // 🔒 ATOMIC LOCK: Prevent two admins from paying the same request concurrently
@@ -926,10 +1162,10 @@ exports.approveVendorPayout = async (req, res) => {
       const refPrefix = isRider ? 'RIDER' : 'VENDOR';
       const payoutResult = await pawaPayService.initiatePayout(
           request.amount,
-          party.momo_number,
+          destinationNumber,
           `${refPrefix}_${request.id.substring(0, 8)}`,
           'Zamdey Payout',
-          party.momo_provider
+          providerCheck.value
       );
 
       if (!payoutResult.success) {
@@ -938,32 +1174,65 @@ exports.approveVendorPayout = async (req, res) => {
               data: { status: 'PENDING' }
           });
           lockedByMe = false;
-          return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+          return res.status(502).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
       }
-
-      const [updatedRequest] = await prisma.$transaction([
-          prisma.payoutRequest.update({
-              where: { id },
-              data: {
-                  status: 'COMPLETED',
-                  pawapay_reference: payoutResult.payoutId,
-                  processed_at: new Date()
-              }
-          }),
-          prisma.transaction.create({
-              data: {
-                  amount: request.amount,
-                  type: 'PAYOUT',
-                  description: `${isRider ? 'Rider' : 'Vendor'} payout approved by Admin`,
-                  restaurant_id: isRider ? null : request.restaurant_id,
-                  rider_id: isRider ? request.rider_id : null,
-                  is_system_money: false
-              }
-          })
-      ]);
 
       const io = req.app.get('socketio');
       const roleLower = isRider ? 'rider' : 'restaurant';
+
+      if (payoutResult.status === 'SIMULATED') {
+          const [updatedRequest] = await prisma.$transaction([
+              prisma.payoutRequest.update({
+                  where: { id },
+                  data: {
+                      status: 'COMPLETED',
+                      pawapay_reference: payoutResult.payoutId,
+                      processed_at: new Date()
+                  }
+              }),
+              prisma.transaction.create({
+                  data: {
+                      amount: request.amount,
+                      type: 'PAYOUT',
+                      description: `${isRider ? 'Rider' : 'Vendor'} payout approved by Admin (PawaPay: ${payoutResult.payoutId})`,
+                      restaurant_id: isRider ? null : request.restaurant_id,
+                      rider_id: isRider ? request.rider_id : null,
+                      is_system_money: false
+                  }
+              })
+          ]);
+
+          if (io) {
+              io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', updatedRequest);
+              io.to(`${roleLower}_${party.id}`).emit('payout_updated', updatedRequest);
+          }
+
+          await notificationService.sendNotification({
+              userId: party.user_id,
+              title: "Payout Approved 💸",
+              body: `Your withdrawal of ${Number(request.amount).toLocaleString()} XAF has been processed and sent to your account!`,
+              type: "PAYOUT_UPDATE",
+              targetId: request.id,
+              io: io
+          });
+
+          return res.json({
+              success: true,
+              status: 'COMPLETED',
+              message: `${isRider ? 'Rider' : 'Vendor'} payout completed (simulated).`,
+              request: updatedRequest
+          });
+      }
+
+      // Live PawaPay transfer stays PROCESSING until webhook confirms COMPLETED or FAILED
+      const updatedRequest = await prisma.payoutRequest.update({
+          where: { id },
+          data: {
+              status: 'PROCESSING',
+              pawapay_reference: payoutResult.payoutId
+          }
+      });
+
       if (io) {
           io.to(`${roleLower}_${party.user_id}`).emit('payout_updated', updatedRequest);
           io.to(`${roleLower}_${party.id}`).emit('payout_updated', updatedRequest);
@@ -971,8 +1240,8 @@ exports.approveVendorPayout = async (req, res) => {
 
       await notificationService.sendNotification({
           userId: party.user_id,
-          title: "Payout Approved 💸",
-          body: `Your withdrawal of ${Number(request.amount).toLocaleString()} XAF has been successfully processed and sent to your account!`,
+          title: "Payout Processing ⏳",
+          body: `Your withdrawal of ${Number(request.amount).toLocaleString()} XAF has been submitted to Mobile Money and is awaiting confirmation.`,
           type: "PAYOUT_UPDATE",
           targetId: request.id,
           io: io
@@ -980,13 +1249,15 @@ exports.approveVendorPayout = async (req, res) => {
 
       res.json({
           success: true,
-          message: `${isRider ? 'Rider' : 'Vendor'} payout marked as completed and money sent.`,
+          status: 'PROCESSING',
+          message: `${isRider ? 'Rider' : 'Vendor'} payout submitted to PawaPay and is processing.`,
+          payoutId: payoutResult.payoutId,
           request: updatedRequest
       });
   } catch (error) {
       if (lockedByMe) {
           await prisma.payoutRequest.updateMany({
-              where: { id, status: 'PROCESSING' },
+              where: { id, status: 'PROCESSING', pawapay_reference: null },
               data: { status: 'PENDING' }
           }).catch(() => {});
       }
@@ -1072,64 +1343,142 @@ exports.rejectVendorPayout = async (req, res) => {
 exports.withdrawPlatformFunds = async (req, res) => {
     try {
         const { amount, phone_number, momo_number, momo_provider, description } = req.body;
-        const reqAmount = Math.round(parseFloat(amount));
+        const reqAmount = parseStrictWholeXaf(amount);
 
-        if (!Number.isFinite(reqAmount) || reqAmount < 500) {
-            return res.status(400).json({ message: "Minimum platform withdrawal is 500 XAF." });
+        if (!reqAmount || reqAmount < 500) {
+            return res.status(400).json({ message: "Enter a whole XAF amount of at least 500 XAF." });
         }
 
         const targetPhone = momo_number || phone_number || process.env.PLATFORM_MOMO_NUMBER;
-        if (!targetPhone) {
-            return res.status(400).json({ message: "Target MoMo phone number is required." });
+        if (!targetPhone || !pawaPayService.isValidCameroonPhone(targetPhone)) {
+            return res.status(400).json({ message: "A valid Cameroon target MoMo phone number is required." });
         }
 
-        const [earned, withdrawn] = await Promise.all([
-            prisma.order.aggregate({
-                where: { status: 'DELIVERED' },
-                _sum: { platform_profit: true }
-            }),
-            prisma.transaction.aggregate({
-                where: { is_system_money: true, type: 'PAYOUT' },
-                _sum: { amount: true }
-            })
-        ]);
+        const providerRaw = momo_provider !== undefined ? momo_provider : process.env.PLATFORM_MOMO_PROVIDER;
+        const providerCheck = normalizeMomoProvider(providerRaw);
+        if (!providerCheck.valid) {
+            return res.status(400).json({ message: "Invalid MoMo provider. Use MTN or ORANGE." });
+        }
 
-        const availableBalance = Math.floor((earned._sum.platform_profit || 0) - (withdrawn._sum.amount || 0));
-        if (reqAmount > availableBalance) {
-            return res.status(400).json({
-                message: `Insufficient platform net balance. Available: ${Math.max(0, availableBalance)} XAF`
+        const { payoutRequest, remainingAfterReserve } = await prisma.$transaction(async (tx) => {
+            if (typeof tx.$executeRawUnsafe === 'function') {
+                await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(7042001)');
+            }
+
+            const [earned, withdrawn, inFlight] = await Promise.all([
+                tx.order.aggregate({
+                    where: { status: 'DELIVERED' },
+                    _sum: { platform_profit: true }
+                }),
+                tx.transaction.aggregate({
+                    where: { is_system_money: true, type: 'PAYOUT' },
+                    _sum: { amount: true }
+                }),
+                tx.payoutRequest.aggregate({
+                    where: { requester_type: 'PLATFORM', status: 'PROCESSING' },
+                    _sum: { amount: true }
+                })
+            ]);
+
+            const availableBalance = Math.floor(
+                (earned._sum.platform_profit || 0) -
+                (withdrawn._sum.amount || 0) -
+                (inFlight._sum.amount || 0)
+            );
+
+            if (reqAmount > availableBalance) {
+                const err = new Error(`Insufficient platform net balance. Available: ${Math.max(0, availableBalance)} XAF`);
+                err.code = 'INSUFFICIENT_FUNDS';
+                throw err;
+            }
+
+            const created = await tx.payoutRequest.create({
+                data: {
+                    requester_type: 'PLATFORM',
+                    amount: reqAmount,
+                    status: 'PROCESSING',
+                    momo_number: String(targetPhone).trim(),
+                    momo_provider: providerCheck.value || null,
+                    momo_account_name: 'Platform Treasury'
+                }
             });
-        }
+
+            return {
+                payoutRequest: created,
+                remainingAfterReserve: Math.max(0, availableBalance - reqAmount)
+            };
+        });
 
         const payoutResult = await pawaPayService.initiatePayout(
             reqAmount,
             targetPhone,
-            `PLAT_${Date.now()}`,
+            `PLAT_${payoutRequest.id.substring(0, 8)}`,
             description || 'Zamdey Platform Pay',
-            momo_provider || process.env.PLATFORM_MOMO_PROVIDER || null
+            providerCheck.value
         );
 
         if (!payoutResult.success) {
-            return res.status(500).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
+            await prisma.payoutRequest.updateMany({
+                where: { id: payoutRequest.id, status: 'PROCESSING' },
+                data: { status: 'CANCELLED', processed_at: new Date() }
+            }).catch(() => {});
+            return res.status(502).json({ message: `PawaPay transfer failed: ${payoutResult.error}` });
         }
 
-        const txRecord = await prisma.transaction.create({
-            data: {
-                amount: reqAmount,
-                type: 'PAYOUT',
-                description: `Platform net withdrawal (PawaPay: ${payoutResult.payoutId})`,
-                is_system_money: true
-            }
+        const io = req.app.get('socketio');
+
+        if (payoutResult.status === 'SIMULATED') {
+            const [completedReq, txRecord] = await prisma.$transaction([
+                prisma.payoutRequest.update({
+                    where: { id: payoutRequest.id },
+                    data: {
+                        status: 'COMPLETED',
+                        pawapay_reference: payoutResult.payoutId,
+                        processed_at: new Date()
+                    }
+                }),
+                prisma.transaction.create({
+                    data: {
+                        amount: reqAmount,
+                        type: 'PAYOUT',
+                        description: `Platform net withdrawal (PawaPay: ${payoutResult.payoutId})`,
+                        is_system_money: true
+                    }
+                })
+            ]);
+
+            io?.emit('payout_updated', completedReq);
+
+            return res.json({
+                success: true,
+                status: 'COMPLETED',
+                message: "Platform net funds transferred (simulated).",
+                payoutId: payoutResult.payoutId,
+                request: completedReq,
+                transaction: txRecord,
+                remaining_balance: remainingAfterReserve
+            });
+        }
+
+        const inFlightReq = await prisma.payoutRequest.update({
+            where: { id: payoutRequest.id },
+            data: { pawapay_reference: payoutResult.payoutId }
         });
+
+        io?.emit('payout_updated', inFlightReq);
 
         res.json({
             success: true,
-            message: "Platform net funds transferred via PawaPay.",
+            status: 'PROCESSING',
+            message: "Platform net withdrawal submitted to PawaPay and is processing.",
             payoutId: payoutResult.payoutId,
-            transaction: txRecord,
-            remaining_balance: Math.max(0, availableBalance - reqAmount)
+            request: inFlightReq,
+            remaining_balance: remainingAfterReserve
         });
     } catch (error) {
+        if (error.code === 'INSUFFICIENT_FUNDS') {
+            return res.status(400).json({ message: error.message });
+        }
         console.error("Platform Withdrawal Error:", error);
         res.status(500).json({ message: "Platform withdrawal failed" });
     }
