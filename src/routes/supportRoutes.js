@@ -77,55 +77,159 @@ const updateSupportHandler = async (req, res) => {
 router.put('/', verifyToken, restrictTo('ADMIN'), updateSupportHandler);
 router.patch('/', verifyToken, restrictTo('ADMIN'), updateSupportHandler);
 
+const VALID_TICKET_STATUSES = ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'];
+
+const formatTicket = (ticket) => ({
+  ...ticket,
+  name: ticket.name || ticket.user?.full_name || 'Anonymous User',
+  email: ticket.email || ticket.user?.email || null,
+  phone: ticket.phone || ticket.user?.phone || null
+});
+
 // GET /api/support/tickets - Fetch support tickets (admins see all, users see their own)
 router.get('/tickets', verifyToken, async (req, res) => {
   try {
     const userId = req.user.id || req.user.userId;
     const isAdmin = (req.user.role || req.user.userRole || '').toUpperCase() === 'ADMIN';
+    const rawStatus = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+
+    const where = {
+      ...(isAdmin ? {} : { user_id: userId }),
+      ...(rawStatus && VALID_TICKET_STATUSES.includes(rawStatus) ? { status: rawStatus } : {})
+    };
 
     const tickets = await prisma.supportTicket.findMany({
-      where: isAdmin ? {} : { user_id: userId },
+      where,
       include: {
         user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
       },
       orderBy: { created_at: 'desc' }
     });
 
-    res.json({ success: true, tickets });
+    const formatted = tickets.map(formatTicket);
+    res.json({ success: true, count: formatted.length, tickets: formatted });
   } catch (error) {
     console.error('Support Tickets Fetch Error:', error);
     res.status(500).json({ success: false, message: 'Failed to fetch support tickets' });
   }
 });
 
-// POST /api/support - Submit a support ticket/message to admins
+// GET /api/support/tickets/:id - View a single ticket (admin or owner)
+router.get('/tickets/:id', verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.userId;
+    const isAdmin = (req.user.role || req.user.userRole || '').toUpperCase() === 'ADMIN';
+
+    const ticket = await prisma.supportTicket.findUnique({
+      where: { id: req.params.id },
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
+      }
+    });
+
+    if (!ticket) {
+      return res.status(404).json({ success: false, message: 'Support ticket not found' });
+    }
+    if (!isAdmin && ticket.user_id !== userId) {
+      return res.status(403).json({ success: false, message: 'Access denied' });
+    }
+
+    res.json({ success: true, ticket: formatTicket(ticket) });
+  } catch (error) {
+    console.error('Support Ticket Fetch Error:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch support ticket' });
+  }
+});
+
+// PATCH / PUT /api/support/tickets/:id (+ /status) - Admin update ticket status
+const updateTicketStatusHandler = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const status = String(req.body.status || '').trim().toUpperCase();
+    if (!VALID_TICKET_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status. Allowed values: ${VALID_TICKET_STATUSES.join(', ')}`
+      });
+    }
+
+    const existing = await prisma.supportTicket.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Support ticket not found' });
+    }
+
+    const updated = await prisma.supportTicket.update({
+      where: { id },
+      data: { status },
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
+      }
+    });
+
+    const formatted = formatTicket(updated);
+    const io = req.app.get('socketio');
+    if (io) {
+      const admins = await prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } });
+      for (const admin of admins) {
+        io.to(`admin_${admin.id}`).emit('support_ticket_updated', formatted);
+      }
+    }
+
+    res.json({ success: true, ticket: formatted });
+  } catch (error) {
+    console.error('Support Ticket Status Update Error:', error);
+    res.status(500).json({ success: false, message: 'Failed to update support ticket' });
+  }
+};
+
+router.patch('/tickets/:id', verifyToken, restrictTo('ADMIN'), updateTicketStatusHandler);
+router.put('/tickets/:id', verifyToken, restrictTo('ADMIN'), updateTicketStatusHandler);
+router.patch('/tickets/:id/status', verifyToken, restrictTo('ADMIN'), updateTicketStatusHandler);
+
+// POST /api/support - Submit a support ticket/complaint to admins
 router.post('/', optionalAuth, async (req, res) => {
   try {
-    const { subject, message, name, phone, email } = req.body;
-    if (!message || !String(message).trim()) {
+    const { subject, name, phone, email } = req.body;
+    const rawMessage = req.body.message ?? req.body.complaint ?? req.body.description ?? req.body.body;
+    if (!rawMessage || !String(rawMessage).trim()) {
       return res.status(400).json({ success: false, message: 'Support message is required.' });
     }
 
     const cleanSubject = (subject && String(subject).trim()) || 'General Help';
-    const cleanMessage = String(message).trim();
+    const cleanMessage = String(rawMessage).trim();
     const userId = req.user?.id || req.user?.userId || null;
+
+    let profileUser = null;
+    if (userId) {
+      profileUser = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, full_name: true, email: true, phone: true, role: true }
+      });
+    }
 
     const ticket = await prisma.supportTicket.create({
       data: {
         user_id: userId,
-        name: name ? String(name).trim() : null,
-        email: email ? String(email).trim().toLowerCase() : (req.user?.email || null),
-        phone: phone ? String(phone).trim() : null,
+        name: name ? String(name).trim() : (profileUser?.full_name || null),
+        email: email ? String(email).trim().toLowerCase() : (profileUser?.email || req.user?.email || null),
+        phone: phone ? String(phone).trim() : (profileUser?.phone || null),
         subject: cleanSubject,
         message: cleanMessage
+      },
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
       }
     });
 
+    const formatted = formatTicket(ticket);
     const io = req.app.get('socketio');
-    const senderInfo = req.user?.email || email || phone || name || 'Anonymous User';
-    const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
+    const senderInfo = formatted.email || formatted.phone || formatted.name || 'Anonymous User';
+    const admins = await prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } });
 
     for (const admin of admins) {
+      if (io) {
+        io.to(`admin_${admin.id}`).emit('support_ticket_created', formatted);
+      }
       await notificationService.sendNotification({
         userId: admin.id,
         title: `Support Request: ${cleanSubject}`,
@@ -136,7 +240,7 @@ router.post('/', optionalAuth, async (req, res) => {
       });
     }
 
-    res.status(201).json({ success: true, message: 'Support request submitted.', ticket });
+    res.status(201).json({ success: true, message: 'Support request submitted.', ticket: formatted });
   } catch (error) {
     console.error('Support Ticket Error:', error);
     res.status(500).json({ success: false, message: 'Failed to submit support request' });

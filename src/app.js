@@ -65,6 +65,9 @@ const allowedOrigins = Array.from(new Set([
   'http://localhost:3000',
   'http://localhost:3001',
   'http://localhost:5173',
+  'http://localhost:8081',
+  'http://127.0.0.1:8081',
+  'http://localhost:19006',
   ...envOrigins
 ]));
 
@@ -83,7 +86,8 @@ const corsOptions = {
     if (isOriginAllowed(origin)) {
       callback(null, true);
     } else {
-      callback(new Error('Not allowed by CORS'));
+      // Return false instead of throwing so disallowed origins receive a clean 204/403 instead of HTTP 500
+      callback(null, false);
     }
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -105,6 +109,12 @@ const io = new Server(server, {
 app.set('socketio', io);
 
 // Middleware
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS' && req.headers.origin && !isOriginAllowed(req.headers.origin)) {
+    return res.status(403).json({ success: false, message: 'Origin not allowed by CORS' });
+  }
+  next();
+});
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
 
@@ -165,6 +175,16 @@ app.get('/health', (req, res) => {
   });
 });
 
+app.get('/api/health', (req, res) => {
+  res.json({
+    success: true,
+    status: 'ok',
+    service: 'zamdey-backend',
+    databaseConfigured: prisma.isDatabaseConfigured(),
+    timestamp: new Date().toISOString()
+  });
+});
+
 // 🔄 ENSURE RUNTIME SCHEMA SYNC BEFORE API REQUESTS
 app.use('/api', async (req, res, next) => {
   if (!prisma.isDatabaseConfigured()) {
@@ -204,6 +224,24 @@ app.use('/api/payments', paymentRoutes);
 app.use('/api/notifications', notificationRoutes); // 🔔 2. MOUNT THIS
 app.use('/api/content', contentRoutes); // 🖼️ MOUNT CONTENT ROUTES
 app.use('/api/support', supportRoutes);
+
+// Global error handler for CORS, malformed JSON, and upload errors
+app.use((err, req, res, next) => {
+  if (err && err.message === 'Not allowed by CORS') {
+    return res.status(403).json({ success: false, message: 'Origin not allowed by CORS' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ success: false, message: 'Invalid JSON request body' });
+  }
+  if (err && err.name === 'MulterError') {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+  if (err && err.message === 'Invalid file type. Only images are allowed!') {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+  console.error('Unhandled Express Error:', err?.message || err);
+  return res.status(500).json({ success: false, message: 'Internal server error' });
+});
 
 // ============================================================
 // 📡 SOCKET.IO INFRASTRUCTURE: OPERATION FLEETPULSE

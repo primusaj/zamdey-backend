@@ -373,6 +373,15 @@ exports.createRestaurant = async (req, res) => {
     const parsedRate = rawRate !== undefined && rawRate !== null && rawRate !== '' ? parseFloat(rawRate) : 10.0;
     const rate = Number.isFinite(parsedRate) ? parsedRate : 10.0;
 
+    let resolvedZoneId = null;
+    if (zone_id !== undefined && zone_id !== null && String(zone_id).trim() !== '') {
+      const zone = await prisma.zone.findUnique({ where: { id: String(zone_id).trim() } });
+      if (!zone) {
+        return res.status(400).json({ message: "Selected zone does not exist." });
+      }
+      resolvedZoneId = zone.id;
+    }
+
     const password_hash = await bcrypt.hash(password, 10);
 
     const createdUser = await prisma.user.create({
@@ -387,7 +396,7 @@ exports.createRestaurant = async (req, res) => {
             restaurant_name: restaurant_name || full_name,
             phone: phone || null,
             address: address || null,
-            zone_id: zone_id || null,
+            zone_id: resolvedZoneId,
             account_status: 'ACTIVE',
             is_open: true,
             food_commission_rate: rate,
@@ -500,6 +509,52 @@ exports.updateRiderCommission = async (req, res) => {
   } catch (error) { res.status(500).json({ message: "Failed to update commission" }); }
 };
 
+exports.updateRestaurantZone = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { zone_id, zone_name } = req.body;
+
+    let restaurant = await prisma.restaurantProfile.findUnique({ where: { id } });
+    if (!restaurant) {
+      restaurant = await prisma.restaurantProfile.findUnique({ where: { user_id: id } });
+    }
+    if (!restaurant) return res.status(404).json({ message: "Restaurant not found" });
+
+    let zone = null;
+    if (zone_id && String(zone_id).trim()) {
+      zone = await prisma.zone.findUnique({ where: { id: String(zone_id).trim() } });
+    } else if (zone_name && String(zone_name).trim()) {
+      zone = await prisma.zone.findFirst({
+        where: { name: { equals: String(zone_name).trim(), mode: 'insensitive' } }
+      });
+    } else {
+      return res.status(400).json({ message: "zone_id is required" });
+    }
+
+    if (!zone) {
+      return res.status(404).json({ message: "Zone not found" });
+    }
+
+    const updated = await prisma.restaurantProfile.update({
+      where: { id: restaurant.id },
+      data: { zone_id: zone.id },
+      include: { zone: true }
+    });
+
+    res.json({
+      success: true,
+      message: "Restaurant zone updated",
+      zone_id: updated.zone_id,
+      zone: updated.zone?.name || null,
+      delivery_fee: updated.zone ? Math.round(Number(updated.zone.base_price)) : 1000,
+      restaurant: updated
+    });
+  } catch (error) {
+    console.error("Update Restaurant Zone Error:", error);
+    res.status(500).json({ message: "Failed to update restaurant zone" });
+  }
+};
+
 exports.updateRiderZone = async (req, res) => {
   try {
     const { id } = req.params;
@@ -570,13 +625,21 @@ exports.approveUser = async (req, res) => {
         });
         userId = profile.user_id;
     } else if (type === 'RESTAURANT') {
+        let validZoneId = null;
+        if (zone_id && String(zone_id).trim()) {
+            const zone = await prisma.zone.findUnique({ where: { id: String(zone_id).trim() } });
+            if (!zone) {
+                return res.status(400).json({ message: "Selected zone does not exist." });
+            }
+            validZoneId = zone.id;
+        }
         const profile = await prisma.restaurantProfile.update({
             where: { id: profile_id },
             data: {
                 account_status: 'ACTIVE',
                 food_commission_rate: rate,
                 is_open: true,
-                ...(zone_id && { zone: { connect: { id: zone_id } } })
+                ...(validZoneId && { zone: { connect: { id: validZoneId } } })
             }
         });
         userId = profile.user_id;
@@ -1632,5 +1695,99 @@ exports.updatePlatformSettings = async (req, res) => {
   } catch (error) {
     console.error("Update Settings Error:", error);
     res.status(500).json({ message: "Failed to update settings" });
+  }
+};
+
+// ==========================================
+// 🎫 8. SUPPORT TICKETS / COMPLAINTS
+// ==========================================
+
+const VALID_TICKET_STATUSES = ['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'];
+
+const formatTicket = (ticket) => ({
+  ...ticket,
+  name: ticket.name || ticket.user?.full_name || 'Anonymous User',
+  email: ticket.email || ticket.user?.email || null,
+  phone: ticket.phone || ticket.user?.phone || null
+});
+
+exports.getSupportTickets = async (req, res) => {
+  try {
+    const rawStatus = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
+    const where = rawStatus && VALID_TICKET_STATUSES.includes(rawStatus)
+      ? { status: rawStatus }
+      : {};
+
+    const tickets = await prisma.supportTicket.findMany({
+      where,
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
+      },
+      orderBy: { created_at: 'desc' }
+    });
+
+    const formatted = tickets.map(formatTicket);
+    res.json({ success: true, count: formatted.length, tickets: formatted });
+  } catch (error) {
+    console.error("Admin Support Tickets Fetch Error:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch support tickets" });
+  }
+};
+
+exports.getSupportTicketById = async (req, res) => {
+  try {
+    const ticket = await prisma.supportTicket.findUnique({
+      where: { id: req.params.id },
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
+      }
+    });
+    if (!ticket) {
+      return res.status(404).json({ success: false, message: "Support ticket not found" });
+    }
+    res.json({ success: true, ticket: formatTicket(ticket) });
+  } catch (error) {
+    console.error("Admin Support Ticket Fetch Error:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch support ticket" });
+  }
+};
+
+exports.updateSupportTicketStatus = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const status = String(req.body.status || '').trim().toUpperCase();
+    if (!VALID_TICKET_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status. Allowed values: ${VALID_TICKET_STATUSES.join(', ')}`
+      });
+    }
+
+    const existing = await prisma.supportTicket.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Support ticket not found" });
+    }
+
+    const updated = await prisma.supportTicket.update({
+      where: { id },
+      data: { status },
+      include: {
+        user: { select: { id: true, full_name: true, email: true, phone: true, role: true } }
+      }
+    });
+
+    const formatted = formatTicket(updated);
+    const io = req.app.get('socketio');
+    if (io) {
+      const admins = await prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } });
+      for (const admin of admins) {
+        io.to(`admin_${admin.id}`).emit('support_ticket_updated', formatted);
+      }
+    }
+
+    res.json({ success: true, ticket: formatted });
+  } catch (error) {
+    console.error("Admin Update Support Ticket Error:", error);
+    res.status(500).json({ success: false, message: "Failed to update support ticket" });
   }
 };

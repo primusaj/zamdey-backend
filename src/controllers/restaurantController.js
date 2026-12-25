@@ -9,6 +9,18 @@ const notificationService = require('../services/notificationService');
 
 exports.getAllRestaurants = async (req, res) => {
   try {
+    const requestedZoneRaw = req.query.user_zone_id || req.query.zone_id;
+    let userZone = null;
+    if (requestedZoneRaw && typeof requestedZoneRaw === 'string' && requestedZoneRaw.trim()) {
+      const trimmed = requestedZoneRaw.trim();
+      userZone = await prisma.zone.findUnique({ where: { id: trimmed } }).catch(() => null);
+      if (!userZone) {
+        userZone = await prisma.zone.findFirst({
+          where: { name: { equals: trimmed, mode: 'insensitive' } }
+        }).catch(() => null);
+      }
+    }
+
     const restaurants = await prisma.restaurantProfile.findMany({
       where: { 
           is_open: true,
@@ -28,13 +40,28 @@ exports.getAllRestaurants = async (req, res) => {
         operating_hours: true, 
         minimum_order_value: true, 
         zone_id: true,
-        zone: { select: { name: true, base_price: true } } 
+        zone: { select: { id: true, name: true, base_price: true } } 
       }
     });
 
     const formatted = restaurants.map(r => {
       const coverUrl = resolveMediaUrl(r.cover_image, req) || "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800";
       const logoUrl = resolveMediaUrl(r.logo_url, req) || "https://via.placeholder.com/150";
+      const hasRestaurantZonePrice = r.zone && Number.isFinite(Number(r.zone.base_price));
+      const hasUserZonePrice = userZone && Number.isFinite(Number(userZone.base_price));
+
+      let feeAmount = 1000;
+      if (hasUserZonePrice && hasRestaurantZonePrice) {
+        feeAmount = r.zone_id === userZone.id
+          ? Number(userZone.base_price)
+          : Number(r.zone.base_price) + Number(userZone.base_price);
+      } else if (hasUserZonePrice) {
+        feeAmount = Number(userZone.base_price);
+      } else if (hasRestaurantZonePrice) {
+        feeAmount = Number(r.zone.base_price);
+      }
+      feeAmount = Math.round(feeAmount);
+
       return {
         id: r.id,
         name: r.restaurant_name, 
@@ -50,10 +77,12 @@ exports.getAllRestaurants = async (req, res) => {
         time: r.prep_time || '30-45 min', 
         operating_hours: r.operating_hours || "08:00 AM - 10:00 PM", 
         minOrderValue: r.minimum_order_value || 0, 
-        deliveryFee: r.zone ? `${r.zone.base_price} XAF` : '1000 XAF', 
+        deliveryFee: `${feeAmount} XAF`,
+        delivery_fee: feeAmount,
         tags: r.tags && r.tags.length > 0 ? r.tags : ['General', 'Local'], 
         category: r.tags && r.tags.length > 0 ? r.tags[0] : 'General', 
         zone_id: r.zone_id,
+        zone_name: r.zone?.name || null,
         location: r.address 
       };
     });
@@ -378,9 +407,15 @@ exports.updateProfile = async (req, res) => {
         ? (momo_account_name ? String(momo_account_name).trim() : null)
         : undefined;
     
-    const zoneUpdate = zone_id && zone_id.trim() !== "" 
-        ? { connect: { id: zone_id } } 
-        : undefined;
+    let zoneUpdate = undefined;
+    if (zone_id !== undefined && zone_id !== null && String(zone_id).trim() !== "") {
+        const cleanZoneId = String(zone_id).trim();
+        const existingZone = await prisma.zone.findUnique({ where: { id: cleanZoneId } });
+        if (!existingZone) {
+            return res.status(400).json({ message: "Selected zone does not exist." });
+        }
+        zoneUpdate = { connect: { id: existingZone.id } };
+    }
 
     const updated = await prisma.restaurantProfile.update({
       where: { user_id: userId },

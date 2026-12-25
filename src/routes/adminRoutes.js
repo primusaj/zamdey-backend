@@ -35,6 +35,8 @@ router.post('/approvals/suspend', adminController.suspendUser);
 
 // Commission & Zone Updates
 router.patch('/restaurants/:id/commission', adminController.updateRestaurantCommission);
+router.patch('/restaurants/:id/zone', adminController.updateRestaurantZone);
+router.put('/restaurants/:id/zone', adminController.updateRestaurantZone);
 router.patch('/riders/:id/commission', adminController.updateRiderCommission);
 router.patch('/riders/:id/zone', adminController.updateRiderZone);
 
@@ -68,5 +70,26 @@ router.post('/riders/:id/reset-lock', adminController.resetRiderLock);
 // ==========================
 router.get('/settings', adminController.getPlatformSettings);
 router.put('/settings', adminController.updatePlatformSettings);
+
+// ==========================
+// 7. SUPPORT TICKETS & COMPLAINTS
+// ==========================
+router.get('/support/tickets', adminController.getSupportTickets);
+router.get('/support/tickets/:id', adminController.getSupportTicketById);
+router.patch('/support/tickets/:id', adminController.updateSupportTicketStatus);
+router.put('/support/tickets/:id', adminController.updateSupportTicketStatus);
+router.patch('/support/tickets/:id/status', adminController.updateSupportTicketStatus);
+
+router.get('/tickets', adminController.getSupportTickets);
+router.get('/tickets/:id', adminController.getSupportTicketById);
+router.patch('/tickets/:id', adminController.updateSupportTicketStatus);
+router.put('/tickets/:id', adminController.updateSupportTicketStatus);
+router.patch('/tickets/:id/status', adminController.updateSupportTicketStatus);
+
+router.get('/complaints', adminController.getSupportTickets);
+router.get('/complaints/:id', adminController.getSupportTicketById);
+router.patch('/complaints/:id', adminController.updateSupportTicketStatus);
+router.put('/complaints/:id', adminController.updateSupportTicketStatus);
+router.patch('/complaints/:id/status', adminController.updateSupportTicketStatus);
 
 module.exports = router;

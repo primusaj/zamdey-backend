@@ -1,5 +1,10 @@
 const prisma = require('../utils/prisma');
-const { parseStrictWholeXaf, normalizeMomoProvider } = require('../utils/validation');
+const {
+  parseStrictWholeXaf,
+  normalizeMomoProvider,
+  isValidCameroonMsisdn,
+  inferMomoProviderFromPhone
+} = require('../utils/validation');
 
 // ==========================================
 // 0. GET PROFILE
@@ -253,19 +258,35 @@ exports.rejectOrder = async (req, res) => {
 exports.updateMomoDetails = async (req, res) => {
   try {
     const userId = req.user.id || req.user.userId;
-    const { momo_provider, momo_number, momo_account_name } = req.body;
+    const rawProvider = req.body.momo_provider ?? req.body.momoProvider;
+    const rawNumber = req.body.momo_number ?? req.body.momoNumber ?? req.body.phone_number;
+    const rawAccountName = req.body.momo_account_name ?? req.body.momoAccountName;
 
-    const profile = await prisma.riderProfile.findUnique({ where: { user_id: userId } });
+    const profile = await prisma.riderProfile.findUnique({
+      where: { user_id: userId },
+      include: { user: { select: { full_name: true, phone: true, email: true } } }
+    });
     if (!profile) return res.status(404).json({ message: "Rider profile not found" });
 
-    const normalizedNumber = momo_number !== undefined
-      ? (momo_number ? String(momo_number).trim() : null)
+    const normalizedNumber = rawNumber !== undefined
+      ? (rawNumber ? String(rawNumber).trim() : null)
       : undefined;
-    const providerCheck = normalizeMomoProvider(momo_provider);
+
+    if (normalizedNumber && !isValidCameroonMsisdn(normalizedNumber)) {
+      return res.status(400).json({ message: "Please enter a valid Cameroon Mobile Money number." });
+    }
+
+    const providerCheck = normalizeMomoProvider(rawProvider);
     if (!providerCheck.valid) {
       return res.status(400).json({ message: "Invalid MoMo provider. Use MTN or ORANGE." });
     }
-    const resolvedProvider = normalizedNumber === null ? null : providerCheck.value;
+
+    let resolvedProvider = providerCheck.value;
+    if (normalizedNumber === null) {
+      resolvedProvider = null;
+    } else if (resolvedProvider === undefined && normalizedNumber) {
+      resolvedProvider = profile.momo_provider || inferMomoProviderFromPhone(normalizedNumber);
+    }
 
     const updated = await prisma.riderProfile.update({
       where: { id: profile.id },
@@ -276,14 +297,16 @@ exports.updateMomoDetails = async (req, res) => {
         ...(normalizedNumber !== undefined && {
           momo_number: normalizedNumber
         }),
-        ...(momo_account_name !== undefined && {
-          momo_account_name: momo_account_name ? String(momo_account_name).trim() : null
+        ...(rawAccountName !== undefined && {
+          momo_account_name: rawAccountName ? String(rawAccountName).trim() : null
         })
-      }
+      },
+      include: { user: { select: { full_name: true, phone: true, email: true } } }
     });
 
     res.json({
       success: true,
+      message: "Mobile Money details updated successfully.",
       ...updated,
       is_online: updated.status !== 'OFFLINE',
       is_busy: updated.status === 'ON_DELIVERY'

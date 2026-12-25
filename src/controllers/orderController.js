@@ -2,25 +2,52 @@ const prisma = require('../utils/prisma');
 const { sendWhatsApp } = require('../services/whatsappService');
 const accountingService = require('../services/accountingService'); // 🚀 INJECTED ACCOUNTING SERVICE
 const notificationService = require('../services/notificationService'); // 🔔 INJECTED NOTIFICATION ENGINE
-const { parseStrictPositiveInt } = require('../utils/validation');
+const { parseStrictPositiveInt, validateOrderPaymentMethod } = require('../utils/validation');
 
 // 🚨 GLOBAL CONFIG: Platform cut on Rider Delivery Fees
 const RIDER_COMMISSION_RATE = 0.15; // 15%
+
+const findZoneByIdOrName = async (rawZone) => {
+    if (!rawZone || typeof rawZone !== 'string') return null;
+    const trimmed = rawZone.trim();
+    if (!trimmed) return null;
+
+    let zone = await prisma.zone.findUnique({ where: { id: trimmed } }).catch(() => null);
+    if (!zone) {
+        zone = await prisma.zone.findFirst({
+            where: { name: { equals: trimmed, mode: 'insensitive' } }
+        }).catch(() => null);
+    }
+    return zone;
+};
 
 const calculateDeliveryFee = async (restaurantId, userZoneId) => {
     const restaurant = await prisma.restaurantProfile.findUnique({
         where: { id: restaurantId },
         include: { zone: true }
     });
-    const userZone = await prisma.zone.findUnique({ where: { id: userZoneId } });
+    const userZone = await findZoneByIdOrName(userZoneId);
 
-    if (!restaurant?.zone || !userZone) return 1000.0; 
+    const hasUserZonePrice = userZone && Number.isFinite(Number(userZone.base_price));
+    const hasRestaurantZonePrice = restaurant?.zone && Number.isFinite(Number(restaurant.zone.base_price));
 
-    if (restaurant.zone_id === userZone.id) {
-        return userZone.base_price;
-    } else {
-        return restaurant.zone.base_price + userZone.base_price;
+    if (hasUserZonePrice && hasRestaurantZonePrice) {
+        if (restaurant.zone_id === userZone.id) {
+            return Number(userZone.base_price);
+        }
+        return Number(restaurant.zone.base_price) + Number(userZone.base_price);
     }
+
+    // Even if restaurant.zone_id is null, honor the live selected user zone price
+    if (hasUserZonePrice) {
+        return Number(userZone.base_price);
+    }
+
+    if (hasRestaurantZonePrice) {
+        return Number(restaurant.zone.base_price);
+    }
+
+    return 1000.0;
 };
 
 const isPickupOrder = (deliveryMode, deliveryAddress) => {
@@ -150,8 +177,23 @@ const getOrderPreview = async (req, res) => {
 
 const createOrder = async (req, res) => {
   try {
-    const { restaurant_id, items, delivery_address, delivery_mode, customer_phone, customer_name, user_zone_id } = req.body;
+    const {
+      restaurant_id,
+      items,
+      delivery_address,
+      delivery_mode,
+      customer_phone,
+      customer_name,
+      user_zone_id,
+      payment_method,
+      momo_provider
+    } = req.body;
     const pickup = isPickupOrder(delivery_mode, delivery_address);
+
+    const paymentCheck = validateOrderPaymentMethod(payment_method ?? momo_provider);
+    if (!paymentCheck.valid) {
+        return res.status(400).json({ success: false, error: paymentCheck.error });
+    }
 
     if (!restaurant_id || !customer_phone || !Array.isArray(items) || items.length === 0 || (!pickup && !user_zone_id)) {
         return res.status(400).json({ error: "Missing required fields" });

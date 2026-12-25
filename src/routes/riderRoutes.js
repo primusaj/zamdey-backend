@@ -16,6 +16,9 @@ router.use(restrictTo('RIDER', 'ADMIN'));
 // 1. PROFILE & MOMO SETTINGS
 router.get('/profile', riderController.getProfile);
 router.put('/profile', riderController.updateMomoDetails);
+router.patch('/profile', riderController.updateMomoDetails);
+router.put('/momo', riderController.updateMomoDetails);
+router.patch('/momo', riderController.updateMomoDetails);
 
 // 2. GET DASHBOARD ORDERS (Fetches the "Blind Folded" list of active orders)
 router.get('/orders', riderController.getRiderOrders);
