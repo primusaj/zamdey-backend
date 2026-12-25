@@ -143,11 +143,16 @@ exports.initiatePayment = async (req, res) => {
             orderId: order.id,
             order_id: order.id,
             status: 'PENDING',
+            order_status: order.status,
             payment_status: 'PENDING',
             pawapay_status: paymentResult.status || 'PENDING',
             provider: selectedProvider,
             amount: Math.round(Number(order.total_amount)),
             currency: 'XAF',
+            awaiting_payment: true,
+            awaiting_kitchen_confirmation: false,
+            next_step: 'CONFIRM_MOMO_PIN',
+            status_label: 'Enter your Mobile Money PIN on your phone to confirm payment.',
             simulated: paymentResult.status === 'SIMULATED'
         });
 
@@ -172,7 +177,12 @@ const lockOrderEscrow = async (existingOrder, io) => {
 
     if (claimed.count === 0) return null;
 
-    const updatedOrder = await prisma.order.findUnique({ where: { id: existingOrder.id } });
+    const updatedOrder = await prisma.order.findUnique({
+        where: { id: existingOrder.id },
+        include: {
+            items: { include: { menu_item: { select: { name: true } } } }
+        }
+    });
     if (!updatedOrder) return null;
 
     const restaurant = await prisma.restaurantProfile.findUnique({
@@ -185,14 +195,27 @@ const lockOrderEscrow = async (existingOrder, io) => {
 
     const paidPayload = {
         orderId: updatedOrder.id,
+        id: updatedOrder.id,
         ticketNumber: updatedOrder.ticket_number,
+        ticket_number: updatedOrder.ticket_number,
         status: updatedOrder.status,
+        order_status: updatedOrder.status,
         paymentStatus: updatedOrder.payment_status,
         payment_status: updatedOrder.payment_status,
+        awaiting_payment: false,
+        awaiting_kitchen_confirmation: true,
+        next_step: 'WAIT_FOR_KITCHEN',
+        status_label: 'Paid — Waiting for Kitchen Confirmation',
         prepTime,
         prep_time: prepTime,
+        total_amount: updatedOrder.total_amount,
+        delivery_fee: updatedOrder.delivery_fee,
         deliveryOtp: updatedOrder.delivery_otp,
         delivery_otp: updatedOrder.delivery_otp,
+        items: (updatedOrder.items || []).map(i => ({
+            quantity: i.quantity,
+            name: i.menu_item?.name || 'Item'
+        })),
         message: "NEW PAID ORDER! Confirm availability and start preparing."
     };
 
@@ -201,6 +224,11 @@ const lockOrderEscrow = async (existingOrder, io) => {
         io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', paidPayload);
         io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('order_paid', paidPayload);
         io.to(updatedOrder.restaurant_id).emit('order_paid', paidPayload);
+        // Also target the restaurant account's user_id room in case the dashboard joined with user.id
+        if (restaurant?.user_id && restaurant.user_id !== updatedOrder.restaurant_id) {
+            io.to(`restaurant_${restaurant.user_id}`).emit('kitchen_wake_up', paidPayload);
+            io.to(`restaurant_${restaurant.user_id}`).emit('order_paid', paidPayload);
+        }
         io.to(`order_${updatedOrder.id}`).emit('order_paid', paidPayload);
     }
 
@@ -365,6 +393,33 @@ exports.getPaymentStatus = async (req, res) => {
 
         const isPaid = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status);
         const canRetry = order.payment_status === 'FAILED' && ['PENDING', 'CONFIRMED'].includes(order.status);
+        let nextStep = 'CONFIRM_MOMO_PIN';
+        let statusLabel = 'Waiting for Mobile Money PIN confirmation.';
+        if (order.status === 'CANCELLED') {
+            nextStep = 'CANCELLED';
+            statusLabel = isPaid ? 'Order Cancelled & Refunded' : 'Order Cancelled';
+        } else if (order.status === 'DELIVERED') {
+            nextStep = 'DELIVERED';
+            statusLabel = 'Delivered. Enjoy your meal!';
+        } else if (['PICKED_UP', 'ON_THE_WAY'].includes(order.status)) {
+            nextStep = 'RIDER_ON_THE_WAY';
+            statusLabel = 'Rider is on the way to you!';
+        } else if (['RIDER_ASSIGNED', 'ACCEPTED'].includes(order.status)) {
+            nextStep = 'RIDER_TO_KITCHEN';
+            statusLabel = 'Rider is heading to the kitchen';
+        } else if (order.status === 'READY_FOR_PICKUP') {
+            nextStep = 'FINDING_RIDER';
+            statusLabel = 'Finding a nearby Rider...';
+        } else if (['CONFIRMED', 'PREPARING'].includes(order.status)) {
+            nextStep = 'KITCHEN_PREPARING';
+            statusLabel = order.status === 'CONFIRMED' ? 'Order Confirmed by Kitchen' : 'Kitchen is Preparing';
+        } else if (isPaid) {
+            nextStep = 'WAIT_FOR_KITCHEN';
+            statusLabel = 'Paid — Waiting for Kitchen Confirmation';
+        } else if (order.payment_status === 'FAILED') {
+            nextStep = 'RETRY_PAYMENT';
+            statusLabel = failureMessage || 'Payment Failed — Tap to Retry';
+        }
 
         res.json({
             success: true,
@@ -379,6 +434,10 @@ exports.getPaymentStatus = async (req, res) => {
             failure_message: failureMessage,
             error: order.payment_status === 'FAILED' ? (failureMessage || 'Payment was not completed. Please try again.') : null,
             can_retry: canRetry,
+            awaiting_payment: order.status === 'PENDING' && ['PENDING', 'FAILED'].includes(order.payment_status),
+            awaiting_kitchen_confirmation: order.status === 'PENDING' && isPaid,
+            next_step: nextStep,
+            status_label: statusLabel,
             prep_time: order.restaurant?.prep_time || '20-40 min',
             delivery_otp: isPaid ? order.delivery_otp : null
         });

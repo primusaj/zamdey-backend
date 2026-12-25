@@ -75,6 +75,7 @@ exports.getRiderOrders = async (req, res) => {
         broadcasts = await prisma.order.findMany({
             where: {
                 status: 'READY_FOR_PICKUP',
+                payment_status: { in: ['IN_ESCROW', 'SETTLED'] },
                 OR: [
                     { restaurant: { zone_id: normalizedZone } },
                     { restaurant: { zone: { name: { equals: normalizedZone, mode: 'insensitive' } } } }
@@ -87,14 +88,17 @@ exports.getRiderOrders = async (req, res) => {
             orderBy: { created_at: 'asc' }
         });
 
-        console.log(`✅ Radar Active: Found ${broadcasts.length} broadcasts for zone '${normalizedZone}'`);
+        console.log(`✅ Radar Active: Found ${broadcasts.length} paid broadcasts for zone '${normalizedZone}'`);
 
         if (broadcasts.length === 0) {
             const allWaiting = await prisma.order.findMany({
-                where: { status: 'READY_FOR_PICKUP' },
+                where: {
+                    status: 'READY_FOR_PICKUP',
+                    payment_status: { in: ['IN_ESCROW', 'SETTLED'] }
+                },
                 include: { restaurant: { select: { restaurant_name: true, zone_id: true, zone: { select: { name: true } } } } }
             });
-            console.log(`⚠️ System Check: There are ${allWaiting.length} total READY_FOR_PICKUP orders in the DB across all zones.`);
+            console.log(`⚠️ System Check: There are ${allWaiting.length} total paid READY_FOR_PICKUP orders in the DB across all zones.`);
             allWaiting.forEach(o => {
                 console.log(`   - Order #${o.ticket_number} | Waiting in Restaurant Zone ID: '${o.restaurant?.zone_id}' (Name: '${o.restaurant?.zone?.name}')`);
             });

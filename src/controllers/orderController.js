@@ -238,16 +238,29 @@ const createOrder = async (req, res) => {
       }
     });
 
-    // Kitchen will be alerted once payment is confirmed in escrow (paymentController.lockOrderEscrow)
+    const restaurantMeta = await prisma.restaurantProfile.findUnique({
+      where: { id: restaurant_id },
+      select: { prep_time: true }
+    }).catch(() => null);
+    const prepTime = restaurantMeta?.prep_time || '20-40 min';
+
+    // Kitchen will be alerted ONLY once payment is confirmed in escrow (paymentController.lockOrderEscrow)
     res.status(201).json({
       success: true,
       orderId: newOrder.id,
       order_id: newOrder.id,
+      ticket_number: newOrder.ticket_number,
       fee: deliveryFee,
       total_amount: totalAmount,
       status: newOrder.status,
+      order_status: newOrder.status,
       payment_status: newOrder.payment_status,
-      payment_required: true
+      payment_required: true,
+      awaiting_payment: true,
+      awaiting_kitchen_confirmation: false,
+      next_step: 'PAY_ORDER',
+      status_label: 'Waiting for Payment',
+      prep_time: prepTime
     });
 
   } catch (error) {
@@ -323,9 +336,11 @@ const assignUserToOrder = async (req, res) => {
     }
 };
 
-const formatTrackedOrder = (order) => {
+const getOrderWorkflowMeta = (order) => {
+    const isPaid = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status);
     let currentStep = 1;
     let statusLabel = "Order Placed";
+    let nextStep = "PAY_ORDER";
     let showRider = false;
 
     switch (order.status) {
@@ -333,31 +348,76 @@ const formatTrackedOrder = (order) => {
             currentStep = 1;
             if (order.payment_status === 'FAILED') {
                 statusLabel = "Payment Failed — Tap to Retry";
+                nextStep = "RETRY_PAYMENT";
             } else if (order.payment_status === 'PENDING') {
                 statusLabel = "Waiting for Payment";
+                nextStep = order.pawapay_reference ? "CONFIRM_MOMO_PIN" : "PAY_ORDER";
             } else {
                 statusLabel = "Paid — Waiting for Kitchen Confirmation";
+                nextStep = "WAIT_FOR_KITCHEN";
             }
             break;
         case 'CONFIRMED':
             currentStep = 2;
             statusLabel = "Order Confirmed by Kitchen";
+            nextStep = "KITCHEN_PREPARING";
             break;
-        case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
-        case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
-        case 'RIDER_ASSIGNED': case 'ACCEPTED': currentStep = 4; statusLabel = "Rider is heading to the kitchen"; showRider = true; break;
-        case 'PICKED_UP': case 'ON_THE_WAY': currentStep = 5; statusLabel = "Rider is on the way to you!"; showRider = true; break;
-        case 'DELIVERED': currentStep = 6; statusLabel = "Delivered. Enjoy your meal!"; showRider = true; break;
+        case 'PREPARING':
+            currentStep = 2;
+            statusLabel = "Kitchen is Preparing";
+            nextStep = "KITCHEN_PREPARING";
+            break;
+        case 'READY_FOR_PICKUP':
+            currentStep = 3;
+            statusLabel = "Finding a nearby Rider...";
+            nextStep = "FINDING_RIDER";
+            break;
+        case 'RIDER_ASSIGNED':
+        case 'ACCEPTED':
+            currentStep = 4;
+            statusLabel = "Rider is heading to the kitchen";
+            nextStep = "RIDER_TO_KITCHEN";
+            showRider = true;
+            break;
+        case 'PICKED_UP':
+        case 'ON_THE_WAY':
+            currentStep = 5;
+            statusLabel = "Rider is on the way to you!";
+            nextStep = "RIDER_ON_THE_WAY";
+            showRider = true;
+            break;
+        case 'DELIVERED':
+            currentStep = 6;
+            statusLabel = "Delivered. Enjoy your meal!";
+            nextStep = "DELIVERED";
+            showRider = true;
+            break;
         case 'CANCELLED':
             currentStep = 0;
-            statusLabel = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status)
-                ? "Order Cancelled & Refunded"
-                : "Order Cancelled";
+            statusLabel = isPaid ? "Order Cancelled & Refunded" : "Order Cancelled";
+            nextStep = "CANCELLED";
             break;
-        default: currentStep = 0; statusLabel = "Order Cancelled";
+        default:
+            currentStep = 0;
+            statusLabel = "Order Cancelled";
+            nextStep = "CANCELLED";
     }
 
-    const isPaid = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status);
+    return {
+        isPaid,
+        currentStep,
+        statusLabel,
+        nextStep,
+        showRider,
+        awaiting_payment: order.status === 'PENDING' && ['PENDING', 'FAILED'].includes(order.payment_status),
+        awaiting_kitchen_confirmation: order.status === 'PENDING' && isPaid,
+        payment_required: order.status === 'PENDING' && ['PENDING', 'FAILED'].includes(order.payment_status),
+        can_retry_payment: order.status === 'PENDING' && order.payment_status === 'FAILED',
+    };
+};
+
+const formatTrackedOrder = (order) => {
+    const meta = getOrderWorkflowMeta(order);
     const prepTime = order.restaurant?.prep_time || '20-40 min';
 
     return {
@@ -365,20 +425,25 @@ const formatTrackedOrder = (order) => {
         ticket: order.ticket_number,
         ticket_number: order.ticket_number,
         status: order.status,
+        order_status: order.status,
         payment_status: order.payment_status,
-        payment_required: order.status === 'PENDING' && ['PENDING', 'FAILED'].includes(order.payment_status),
-        can_retry_payment: order.status === 'PENDING' && order.payment_status === 'FAILED',
+        payment_required: meta.payment_required,
+        awaiting_payment: meta.awaiting_payment,
+        awaiting_kitchen_confirmation: meta.awaiting_kitchen_confirmation,
+        can_retry_payment: meta.can_retry_payment,
+        next_step: meta.nextStep,
         prep_time: prepTime,
         estimated_time: prepTime,
         total: order.total_amount,
         delivery_fee: order.delivery_fee,
         date: new Date(order.created_at).toLocaleString(),
-        currentStep,
-        statusLabel,
+        currentStep: meta.currentStep,
+        statusLabel: meta.statusLabel,
+        status_label: meta.statusLabel,
         delivery_address: order.delivery_address,
         restaurant_location: order.restaurant?.address || null,
-        delivery_otp: isPaid ? order.delivery_otp : null,
-        rider: (showRider && order.rider) ? {
+        delivery_otp: meta.isPaid ? order.delivery_otp : null,
+        rider: (meta.showRider && order.rider) ? {
             name: order.rider.user.full_name,
             phone: order.rider.user.phone,
             plate: order.rider.plate_number || "Motorbike",
@@ -519,9 +584,25 @@ const updateStatus = async (req, res) => {
         return res.status(400).json({ error: `Cannot update an order that is already ${existingOrder.status}.` });
     }
 
-    if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
+    const KITCHEN_STAGES = ['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'];
+    const ALLOWED_STAGE_TRANSITIONS = {
+        PENDING: ['CONFIRMED'],
+        CONFIRMED: ['PREPARING'],
+        PREPARING: ['READY_FOR_PICKUP'],
+    };
+
+    if (KITCHEN_STAGES.includes(status)) {
+        if (!isAdmin && !isOwningVendor) {
+            return res.status(403).json({ error: "Only the kitchen or an admin can confirm, prepare, or mark an order ready." });
+        }
         if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
             return res.status(400).json({ error: "Cannot confirm, prepare, or dispatch an order before payment is confirmed." });
+        }
+        const allowedNext = ALLOWED_STAGE_TRANSITIONS[existingOrder.status] || [];
+        if (existingOrder.status !== status && !allowedNext.includes(status)) {
+            return res.status(400).json({
+                error: `Invalid order step: cannot jump from ${existingOrder.status} to ${status}. Follow PENDING → CONFIRMED → PREPARING → READY_FOR_PICKUP.`
+            });
         }
     }
 
@@ -579,14 +660,21 @@ const updateStatus = async (req, res) => {
     }
 
     // 🚀 OPERATION FLEETPULSE: THE BROADCAST TRIGGER
-    if (status === 'READY_FOR_PICKUP') {
+    if (status === 'READY_FOR_PICKUP' && ['IN_ESCROW', 'SETTLED'].includes(updated.payment_status)) {
         const io = req.app.get('socketio');
         if (io) {
+            const broadcastPayload = {
+                ...updated,
+                zone_id: updated.restaurant?.zone_id || null,
+                zone_name: updated.restaurant?.zone?.name || null,
+                restaurant_name: updated.restaurant?.restaurant_name || null,
+                restaurant_address: updated.restaurant?.address || null,
+            };
             if (updated.restaurant?.zone_id) {
                 const zoneRoom = `zone_${updated.restaurant.zone_id}`;
-                io.to(zoneRoom).emit('order_broadcast', updated);
+                io.to(zoneRoom).emit('order_broadcast', broadcastPayload);
             }
-            io.emit('order_broadcast_global', updated);
+            io.emit('order_broadcast_global', broadcastPayload);
         }
     }
 

@@ -244,10 +244,23 @@ exports.getDashboard = async (req, res) => {
       orderBy: { created_at: 'asc' }
     });
 
+    const pendingPaymentCount = typeof prisma.order.count === 'function'
+      ? await prisma.order.count({
+          where: {
+            restaurant_id: profile.id,
+            status: 'PENDING',
+            payment_status: { in: ['PENDING', 'FAILED'] }
+          }
+        })
+      : 0;
+
     res.json({ 
         profile, 
         orders: activeOrders,
-        stats: { activeCount: activeOrders.length }
+        stats: {
+          activeCount: activeOrders.length,
+          pendingPaymentCount
+        }
     });
   } catch (error) {
     res.status(500).json({ message: 'Server Error' });
@@ -290,12 +303,27 @@ exports.updateOrderStatus = async (req, res) => {
         if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
             return res.status(400).json({ message: 'Cannot confirm, prepare, or dispatch an order before payment is confirmed.' });
         }
+
+        const ALLOWED_VENDOR_TRANSITIONS = {
+            PENDING: ['CONFIRMED'],
+            CONFIRMED: ['PREPARING'],
+            PREPARING: ['READY_FOR_PICKUP'],
+        };
+        const allowedNext = ALLOWED_VENDOR_TRANSITIONS[existingOrder.status] || [];
+        if (existingOrder.status !== status && !allowedNext.includes(status)) {
+            return res.status(400).json({
+                message: `Invalid order step: cannot move from ${existingOrder.status} to ${status}. Follow PENDING → CONFIRMED → PREPARING → READY_FOR_PICKUP.`
+            });
+        }
     }
 
     const order = await prisma.order.update({
       where: { id: id },
       data: { status },
-      include: { restaurant: true } // 🚨 FIX: Included restaurant so we can ping the specific Zone Room
+      include: {
+        restaurant: { include: { zone: true } },
+        items: { include: { menu_item: true } }
+      }
     });
 
     const io = req.app.get('socketio');
@@ -315,13 +343,21 @@ exports.updateOrderStatus = async (req, res) => {
     }
     
     // 🚀 OPERATION FLEETPULSE: THE BROADCAST TRIGGER
-    if (status === 'READY_FOR_PICKUP') {
+    if (status === 'READY_FOR_PICKUP' && ['IN_ESCROW', 'SETTLED'].includes(order.payment_status)) {
         if (io) {
-            const zoneRoom = `zone_${order.restaurant.zone_id}`;
-            io.to(zoneRoom).emit('order_broadcast', order);
-            
-            // 🚨 DEV FALLBACK: Pings all riders globally in case your frontend isn't explicitly joining zone rooms yet
-            io.emit('order_broadcast_global', order); 
+            const broadcastPayload = {
+                ...order,
+                zone_id: order.restaurant?.zone_id || null,
+                zone_name: order.restaurant?.zone?.name || null,
+                restaurant_name: order.restaurant?.restaurant_name || null,
+                restaurant_address: order.restaurant?.address || null,
+            };
+            if (order.restaurant?.zone_id) {
+                const zoneRoom = `zone_${order.restaurant.zone_id}`;
+                io.to(zoneRoom).emit('order_broadcast', broadcastPayload);
+            }
+            // Fallback broadcast for riders whose frontend hasn't joined a zone room yet
+            io.emit('order_broadcast_global', broadcastPayload); 
         }
     }
 
