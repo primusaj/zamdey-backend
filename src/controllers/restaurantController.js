@@ -300,11 +300,14 @@ exports.updateOrderStatus = async (req, res) => {
 
     const io = req.app.get('socketio');
 
-    if (status === 'CONFIRMED' && existingOrder.customer) {
+    if (existingOrder.customer && ['CONFIRMED', 'PREPARING'].includes(status)) {
+        const prepTime = order.restaurant?.prep_time || '20-40 min';
         await notificationService.sendNotification({
             userId: existingOrder.customer.user_id,
-            title: "Order Confirmed! ✅",
-            body: `The kitchen has confirmed Order #${order.ticket_number}.`,
+            title: status === 'CONFIRMED' ? "Order Confirmed! ✅" : "Kitchen is Cooking 🍳",
+            body: status === 'CONFIRMED'
+                ? `The kitchen has confirmed Order #${order.ticket_number}. Expected prep time: ${prepTime}.`
+                : `Your Order #${order.ticket_number} is now being prepared (est. ${prepTime}).`,
             type: "ORDER_UPDATE",
             targetId: order.id,
             io: io

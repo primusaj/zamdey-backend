@@ -12,6 +12,7 @@ const getConfig = () => {
         : 'https://api.sandbox.pawapay.io/v2';
 
     let baseUrl = rawBaseUrl || defaultBaseUrl;
+    baseUrl = baseUrl.replace(/\/(deposits|payouts)\/?$/i, '').replace(/\/+$/, '');
     if (!/\/v\d+$/i.test(baseUrl)) {
         baseUrl = `${baseUrl}/v2`;
     }
@@ -62,11 +63,6 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
     };
 };
 
-exports.formatPhone = formatPhone;
-exports.isValidCameroonPhone = isValidCameroonPhone;
-exports.isTokenConfigured = isTokenConfigured;
-exports.verifyWebhookSignature = verifyWebhookSignature;
-
 // 🛠️ HELPER: Determine Provider / Correspondent (Cameroon MTN or Orange)
 // PawaPay Cameroon codes: MTN_MOMO_CMR and ORANGE_CMR
 const getProvider = (cleanPhone, momoProvider = null) => {
@@ -82,6 +78,19 @@ const getProvider = (cleanPhone, momoProvider = null) => {
     return 'MTN_MOMO_CMR';
 };
 
+const getPhonePrefixProvider = (cleanPhone) => {
+    if (/^237(69|65[5-9])/.test(cleanPhone)) return 'ORANGE_CMR';
+    if (/^237(67|68|65[0-4])/.test(cleanPhone)) return 'MTN_MOMO_CMR';
+    return null;
+};
+
+exports.formatPhone = formatPhone;
+exports.isValidCameroonPhone = isValidCameroonPhone;
+exports.isTokenConfigured = isTokenConfigured;
+exports.verifyWebhookSignature = verifyWebhookSignature;
+exports.getProvider = getProvider;
+exports.getPhonePrefixProvider = getPhonePrefixProvider;
+
 // PawaPay requires customerMessage / statementDescription to be 4-22 alphanumeric/space chars
 const sanitizeDescription = (description, fallback = 'Zamdey Payout') => {
     const cleaned = String(description || fallback)
@@ -92,13 +101,45 @@ const sanitizeDescription = (description, fallback = 'Zamdey Payout') => {
     return cleaned.length >= 4 ? cleaned : fallback;
 };
 
-const extractFailureMessage = (data, fallback = 'PawaPay request failed') => {
-    return (
+const FRIENDLY_FAILURE_MESSAGES = {
+    PAYMENT_NOT_APPROVED: 'Payment was not approved on your phone (timed out or cancelled). Please try again.',
+    INSUFFICIENT_BALANCE: 'Insufficient Mobile Money balance. Please top up and try again.',
+    PAYER_LIMIT_REACHED: 'Your Mobile Money transaction limit has been reached.',
+    PAYER_NOT_FOUND: 'No active Mobile Money account was found for this phone number.',
+    WALLET_NOT_FOUND: 'No active Mobile Money wallet was found for this phone number.',
+    INVALID_PAYER_FORMAT: 'Please check your Mobile Money phone number and try again.',
+    INVALID_PHONE_NUMBER: 'Please check your Mobile Money phone number and try again.',
+    AMOUNT_TOO_SMALL: 'Order total is below the minimum Mobile Money payment amount.',
+    AMOUNT_TOO_LARGE: 'Order total exceeds the maximum Mobile Money payment amount.',
+    AMOUNT_OUT_OF_BOUNDS: 'Order total is outside the allowed Mobile Money payment range.',
+    INVALID_AMOUNT: 'Invalid payment amount. Mobile Money requires a whole XAF amount.',
+    PROVIDER_TEMPORARILY_UNAVAILABLE: 'Mobile Money network is temporarily unavailable. Please try again shortly.',
+    UNSPECIFIED_FAILURE: 'Mobile Money could not complete this payment. Please try again.',
+};
+
+const extractFailureDetails = (data, fallback = 'PawaPay request failed') => {
+    const code =
+        data?.failureReason?.failureCode ||
+        data?.rejectionReason?.rejectionCode ||
+        data?.errorCode ||
+        null;
+    const rawMessage =
         data?.failureReason?.failureMessage ||
         data?.rejectionReason?.rejectionMessage ||
+        data?.errorMessage ||
         data?.message ||
-        fallback
-    );
+        fallback;
+    const normalizedCode = code ? String(code).trim().toUpperCase() : null;
+    const friendlyMessage = (normalizedCode && FRIENDLY_FAILURE_MESSAGES[normalizedCode]) || rawMessage;
+    return {
+        code: normalizedCode,
+        message: friendlyMessage,
+        rawMessage,
+    };
+};
+
+const extractFailureMessage = (data, fallback = 'PawaPay request failed') => {
+    return extractFailureDetails(data, fallback).message;
 };
 
 // ==========================================
@@ -173,29 +214,35 @@ exports.initiateCharge = async (amount, phoneNumber, orderId, momoProvider = nul
 
         const remoteStatus = response.data?.status ? String(response.data.status).toUpperCase() : 'ACCEPTED';
         if (remoteStatus === 'REJECTED' || remoteStatus === 'FAILED') {
-            const msg = extractFailureMessage(response.data, 'Deposit rejected by PawaPay');
-            console.error("❌ PawaPay Deposit Rejected:", response.data);
+            const details = extractFailureDetails(response.data, 'Deposit rejected by PawaPay');
+            console.error(`❌ PawaPay Deposit Rejected (${depositId}, ${provider}, ${details.code || 'NO_CODE'}):`, response.data);
             return {
                 success: false,
                 status: remoteStatus,
                 depositId,
-                error: msg,
+                error: details.message,
+                failureCode: details.code,
+                failureMessage: details.message,
                 originalData: response.data
             };
         }
 
+        console.log(`✅ PawaPay Deposit Accepted (${depositId}, ${provider}, status=${remoteStatus})`);
         return {
             success: true,
-            status: 'PENDING',
+            status: remoteStatus === 'ACCEPTED' ? 'PENDING' : remoteStatus,
             depositId,
             originalData: response.data
         };
 
     } catch (error) {
-        console.error("❌ PawaPay Deposit Error:", error.response?.data || error.message);
+        const details = extractFailureDetails(error.response?.data, error.message);
+        console.error(`❌ PawaPay Deposit Error (${depositId}, ${provider}, HTTP ${error.response?.status || 'NO_RESP'}, ${details.code || 'NO_CODE'}):`, error.response?.data || error.message);
         return {
             success: false,
-            error: extractFailureMessage(error.response?.data, error.message)
+            error: details.message,
+            failureCode: details.code,
+            failureMessage: details.message
         };
     }
 };
@@ -351,17 +398,29 @@ exports.checkDepositStatus = async (depositId) => {
 
         const record = extractTransactionRecord(response.data);
         const status = record?.status ? String(record.status).toUpperCase() : null;
+        const details = (status && ['FAILED', 'REJECTED', 'CANCELLED'].includes(status))
+            ? extractFailureDetails(record, 'Payment was not completed.')
+            : { code: null, message: null };
+
+        if (status && ['FAILED', 'REJECTED', 'CANCELLED'].includes(status)) {
+            console.warn(`⚠️ PawaPay Deposit Status ${depositId}: ${status} (${details.code || 'NO_CODE'}) — ${details.message}`);
+        }
 
         return {
             success: Boolean(status),
             status,
+            failureCode: details.code,
+            failureMessage: details.message,
             record
         };
     } catch (error) {
-        console.error("❌ PawaPay Deposit Status Error:", error.response?.data || error.message);
+        const details = extractFailureDetails(error.response?.data, error.message);
+        console.error(`❌ PawaPay Deposit Status Error (${depositId}, HTTP ${error.response?.status || 'NO_RESP'}):`, error.response?.data || error.message);
         return {
             success: false,
-            error: extractFailureMessage(error.response?.data, error.message)
+            error: details.message,
+            failureCode: details.code,
+            failureMessage: details.message
         };
     }
 };
@@ -393,17 +452,25 @@ exports.checkPayoutStatus = async (payoutId) => {
 
         const record = extractTransactionRecord(response.data);
         const status = record?.status ? String(record.status).toUpperCase() : null;
+        const details = (status && ['FAILED', 'REJECTED', 'CANCELLED'].includes(status))
+            ? extractFailureDetails(record, 'Payout failed.')
+            : { code: null, message: null };
 
         return {
             success: Boolean(status),
             status,
+            failureCode: details.code,
+            failureMessage: details.message,
             record
         };
     } catch (error) {
-        console.error("❌ PawaPay Payout Status Error:", error.response?.data || error.message);
+        const details = extractFailureDetails(error.response?.data, error.message);
+        console.error(`❌ PawaPay Payout Status Error (${payoutId}, HTTP ${error.response?.status || 'NO_RESP'}):`, error.response?.data || error.message);
         return {
             success: false,
-            error: extractFailureMessage(error.response?.data, error.message)
+            error: details.message,
+            failureCode: details.code,
+            failureMessage: details.message
         };
     }
 };

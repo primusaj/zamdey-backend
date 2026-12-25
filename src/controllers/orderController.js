@@ -331,9 +331,13 @@ const formatTrackedOrder = (order) => {
     switch (order.status) {
         case 'PENDING':
             currentStep = 1;
-            statusLabel = order.payment_status === 'PENDING'
-                ? "Waiting for Payment"
-                : "Paid — Waiting for Kitchen Confirmation";
+            if (order.payment_status === 'FAILED') {
+                statusLabel = "Payment Failed — Tap to Retry";
+            } else if (order.payment_status === 'PENDING') {
+                statusLabel = "Waiting for Payment";
+            } else {
+                statusLabel = "Paid — Waiting for Kitchen Confirmation";
+            }
             break;
         case 'CONFIRMED':
             currentStep = 2;
@@ -353,12 +357,19 @@ const formatTrackedOrder = (order) => {
         default: currentStep = 0; statusLabel = "Order Cancelled";
     }
 
+    const isPaid = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status);
+    const prepTime = order.restaurant?.prep_time || '20-40 min';
+
     return {
         id: order.id,
         ticket: order.ticket_number,
         ticket_number: order.ticket_number,
         status: order.status,
         payment_status: order.payment_status,
+        payment_required: order.status === 'PENDING' && ['PENDING', 'FAILED'].includes(order.payment_status),
+        can_retry_payment: order.status === 'PENDING' && order.payment_status === 'FAILED',
+        prep_time: prepTime,
+        estimated_time: prepTime,
         total: order.total_amount,
         delivery_fee: order.delivery_fee,
         date: new Date(order.created_at).toLocaleString(),
@@ -366,7 +377,7 @@ const formatTrackedOrder = (order) => {
         statusLabel,
         delivery_address: order.delivery_address,
         restaurant_location: order.restaurant?.address || null,
-        delivery_otp: order.delivery_otp,
+        delivery_otp: isPaid ? order.delivery_otp : null,
         rider: (showRider && order.rider) ? {
             name: order.rider.user.full_name,
             phone: order.rider.user.phone,
@@ -375,7 +386,8 @@ const formatTrackedOrder = (order) => {
         } : null,
         restaurant: {
             name: order.restaurant?.restaurant_name || "Unknown Store",
-            phone: order.restaurant?.phone || null
+            phone: order.restaurant?.phone || null,
+            prep_time: prepTime
         },
         items: (order.items || []).map(i => `${i.quantity}x ${i.menu_item.name}`)
     };
@@ -386,7 +398,7 @@ const trackOrder = async (req, res) => {
     const order = await prisma.order.findUnique({
       where: { id: req.params.id },
       include: {
-        restaurant: { select: { restaurant_name: true, phone: true, address: true } },
+        restaurant: { select: { restaurant_name: true, phone: true, address: true, prep_time: true } },
         rider: { include: { user: { select: { full_name: true, phone: true } } } },
         items: { include: { menu_item: true } }
       }
@@ -422,7 +434,7 @@ const lookupOrder = async (req, res) => {
     const order = await prisma.order.findFirst({
       where,
       include: {
-        restaurant: { select: { restaurant_name: true, phone: true, address: true } },
+        restaurant: { select: { restaurant_name: true, phone: true, address: true, prep_time: true } },
         rider: { include: { user: { select: { full_name: true, phone: true } } } },
         items: { include: { menu_item: true } }
       }
@@ -546,11 +558,12 @@ const updateStatus = async (req, res) => {
 
     // 🔔 NOTIFICATION: Alert Customer of general status updates
     if (updated.customer) {
+        const prepTime = updated.restaurant?.prep_time || '20-40 min';
         let msg = `Your order is now ${status.replace(/_/g, ' ')}.`;
         if (status === 'CONFIRMED') {
-            msg = `The kitchen has confirmed your order!`;
+            msg = `The kitchen has confirmed your order! Expected preparation time: ${prepTime}.`;
         }
-        if (status === 'PREPARING') msg = `The kitchen is preparing your food now.`;
+        if (status === 'PREPARING') msg = `The kitchen is preparing your food now (est. ${prepTime}).`;
         if (status === 'READY_FOR_PICKUP') msg = `Your food is ready! Looking for a nearby rider.`;
 
         if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
@@ -628,7 +641,9 @@ const acceptOrderBroadcast = async (req, res) => {
         const io = req.app.get('socketio');
         
         // Remove from everyone's radar
-        io.to(`zone_${updatedOrder.zone_id}`).emit('broadcast_removed', { orderId });
+        if (io && updatedOrder.zone_id) {
+            io.to(`zone_${updatedOrder.zone_id}`).emit('broadcast_removed', { orderId });
+        }
         
         // 🔔 NOTIFICATION: Tell the Customer a Rider has claimed it
         if (updatedOrder.finalizedOrder.customer) {
@@ -693,7 +708,9 @@ const processPickupHandshake = async (req, res) => {
         });
 
         const io = req.app.get('socketio');
-        io.to(`zone_${order.restaurant.zone_id}`).emit('handshake_complete', { orderId });
+        if (io && order.restaurant?.zone_id) {
+            io.to(`zone_${order.restaurant.zone_id}`).emit('handshake_complete', { orderId });
+        }
 
         // 🔔 NOTIFICATION: Tell Customer food is on the way!
         if (updatedOrder.status === 'ON_THE_WAY' && updatedOrder.customer) {

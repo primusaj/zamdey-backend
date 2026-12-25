@@ -3,7 +3,14 @@ const pawaPayService = require('../services/pawaPayService');
 const notificationService = require('../services/notificationService');
 const { normalizeMomoProvider } = require('../utils/validation');
 
-const IN_FLIGHT_PAWAPAY_STATUSES = ['ACCEPTED', 'SUBMITTED', 'ENQUEUED', 'PENDING', 'PROCESSING'];
+const IN_FLIGHT_PAWAPAY_STATUSES = [
+    'ACCEPTED',
+    'SUBMITTED',
+    'ENQUEUED',
+    'PENDING',
+    'PROCESSING',
+    'IN_RECONCILIATION'
+];
 const FAILED_PAWAPAY_STATUSES = ['FAILED', 'REJECTED', 'CANCELLED'];
 
 // ==========================================
@@ -11,7 +18,9 @@ const FAILED_PAWAPAY_STATUSES = ['FAILED', 'REJECTED', 'CANCELLED'];
 // ==========================================
 exports.initiatePayment = async (req, res) => {
     try {
-        const { order_id, phone_number, momo_provider } = req.body;
+        const order_id = req.body.order_id || req.body.orderId;
+        const phone_number = req.body.phone_number || req.body.phone || req.body.customer_phone;
+        const momo_provider = req.body.momo_provider || req.body.provider || req.body.payment_method;
 
         if (!order_id || !phone_number) {
             return res.status(400).json({ error: "order_id and phone_number are required" });
@@ -34,7 +43,10 @@ exports.initiatePayment = async (req, res) => {
         }
 
         if (order.payment_status === 'IN_ESCROW' || order.payment_status === 'SETTLED') {
-            return res.status(400).json({ error: "Order is already paid" });
+            return res.status(400).json({
+                alreadyPaid: true,
+                error: "Order is already paid"
+            });
         }
 
         if (!['PENDING', 'CONFIRMED'].includes(order.status)) {
@@ -43,7 +55,16 @@ exports.initiatePayment = async (req, res) => {
             });
         }
 
-        if (order.pawapay_reference && order.payment_status === 'PENDING') {
+        const cleanPhone = pawaPayService.formatPhone(phone_number);
+        const selectedProvider = pawaPayService.getProvider(cleanPhone, providerCheck.value);
+        const prefixProvider = pawaPayService.getPhonePrefixProvider(cleanPhone);
+        if (prefixProvider && prefixProvider !== selectedProvider) {
+            console.warn(
+                `⚠️ PawaPay provider mismatch warning for order ${order.id}: phone prefix looks like ${prefixProvider}, but ${selectedProvider} was requested.`
+            );
+        }
+
+        if (order.pawapay_reference && ['PENDING', 'FAILED'].includes(order.payment_status)) {
             const existingStatus = await pawaPayService.checkDepositStatus(order.pawapay_reference);
             if (existingStatus.success && existingStatus.status === 'COMPLETED') {
                 await lockOrderEscrow(order, req.app?.get('socketio'));
@@ -51,6 +72,7 @@ exports.initiatePayment = async (req, res) => {
                     success: false,
                     alreadyPaid: true,
                     depositId: order.pawapay_reference,
+                    orderId: order.id,
                     error: "Order payment has already been completed."
                 });
             }
@@ -60,11 +82,16 @@ exports.initiatePayment = async (req, res) => {
                     success: false,
                     inFlight: true,
                     depositId: order.pawapay_reference,
-                    error: "A payment prompt is already active for this order. Please approve it on your phone before retrying."
+                    orderId: order.id,
+                    pawapay_status: existingStatus.status,
+                    error: "A payment prompt is already active for this order. Please enter your PIN on your phone before retrying."
                 });
             }
 
-            const canReplace = FAILED_PAWAPAY_STATUSES.includes(existingStatus.status) || existingStatus.status === 'NOT_FOUND';
+            const canReplace =
+                order.payment_status === 'FAILED' ||
+                FAILED_PAWAPAY_STATUSES.includes(existingStatus.status) ||
+                existingStatus.status === 'NOT_FOUND';
             if (!canReplace && pawaPayService.isTokenConfigured()) {
                 return res.status(502).json({
                     error: "Could not verify the previous payment attempt. Please check its status and try again shortly."
@@ -74,23 +101,32 @@ exports.initiatePayment = async (req, res) => {
 
         const paymentResult = await pawaPayService.initiateCharge(
             order.total_amount,
-            phone_number,
+            cleanPhone,
             order.id,
-            providerCheck.value
+            selectedProvider
         );
 
         if (!paymentResult.success) {
-            return res.status(502).json({ error: paymentResult.error || "Failed to initiate mobile money prompt" });
+            return res.status(502).json({
+                success: false,
+                error: paymentResult.error || "Failed to initiate mobile money prompt",
+                failure_code: paymentResult.failureCode || null,
+                failure_message: paymentResult.error || "Failed to initiate mobile money prompt",
+                can_retry: true
+            });
         }
 
         const updated = await prisma.order.updateMany({
             where: {
                 id: order_id,
-                payment_status: 'PENDING',
+                payment_status: { in: ['PENDING', 'FAILED'] },
                 status: { in: ['PENDING', 'CONFIRMED'] },
                 pawapay_reference: order.pawapay_reference
             },
-            data: { pawapay_reference: paymentResult.depositId }
+            data: {
+                pawapay_reference: paymentResult.depositId,
+                payment_status: 'PENDING'
+            }
         });
 
         if (updated.count === 0) {
@@ -102,8 +138,17 @@ exports.initiatePayment = async (req, res) => {
 
         res.json({
             success: true,
-            message: "USSD Prompt sent to phone",
-            depositId: paymentResult.depositId
+            message: "USSD Prompt sent to your phone. Enter your Mobile Money PIN to confirm.",
+            depositId: paymentResult.depositId,
+            orderId: order.id,
+            order_id: order.id,
+            status: 'PENDING',
+            payment_status: 'PENDING',
+            pawapay_status: paymentResult.status || 'PENDING',
+            provider: selectedProvider,
+            amount: Math.round(Number(order.total_amount)),
+            currency: 'XAF',
+            simulated: paymentResult.status === 'SIMULATED'
         });
 
     } catch (error) {
@@ -113,12 +158,12 @@ exports.initiatePayment = async (req, res) => {
 };
 
 const lockOrderEscrow = async (existingOrder, io) => {
-    if (!existingOrder || existingOrder.payment_status !== 'PENDING') return null;
+    if (!existingOrder || !['PENDING', 'FAILED'].includes(existingOrder.payment_status)) return null;
 
     const generatedOtp = existingOrder.delivery_otp || Math.floor(1000 + Math.random() * 9000).toString();
 
     const claimed = await prisma.order.updateMany({
-        where: { id: existingOrder.id, payment_status: 'PENDING' },
+        where: { id: existingOrder.id, payment_status: { in: ['PENDING', 'FAILED'] } },
         data: {
             payment_status: 'IN_ESCROW',
             delivery_otp: generatedOtp
@@ -130,31 +175,40 @@ const lockOrderEscrow = async (existingOrder, io) => {
     const updatedOrder = await prisma.order.findUnique({ where: { id: existingOrder.id } });
     if (!updatedOrder) return null;
 
-    console.log(`✅ Escrow Locked. Order status preserved (${updatedOrder.status}). OTP preserved/generated: ${updatedOrder.delivery_otp}`);
-
-    if (io) {
-        const wakePayload = {
-            orderId: updatedOrder.id,
-            ticketNumber: updatedOrder.ticket_number,
-            status: updatedOrder.status,
-            paymentStatus: updatedOrder.payment_status,
-            message: "NEW PAID ORDER! Confirm availability and start preparing."
-        };
-        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', wakePayload);
-        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', wakePayload);
-        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('order_paid', wakePayload);
-        io.to(updatedOrder.restaurant_id).emit('order_paid', wakePayload);
-    }
-
     const restaurant = await prisma.restaurantProfile.findUnique({
         where: { id: updatedOrder.restaurant_id },
-        select: { user_id: true }
+        select: { user_id: true, restaurant_name: true, prep_time: true }
     });
+    const prepTime = restaurant?.prep_time || '20-40 min';
+
+    console.log(`✅ Escrow Locked. Order ${updatedOrder.id} status preserved (${updatedOrder.status}). Prep time: ${prepTime}. OTP ready.`);
+
+    const paidPayload = {
+        orderId: updatedOrder.id,
+        ticketNumber: updatedOrder.ticket_number,
+        status: updatedOrder.status,
+        paymentStatus: updatedOrder.payment_status,
+        payment_status: updatedOrder.payment_status,
+        prepTime,
+        prep_time: prepTime,
+        deliveryOtp: updatedOrder.delivery_otp,
+        delivery_otp: updatedOrder.delivery_otp,
+        message: "NEW PAID ORDER! Confirm availability and start preparing."
+    };
+
+    if (io) {
+        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', paidPayload);
+        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', paidPayload);
+        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('order_paid', paidPayload);
+        io.to(updatedOrder.restaurant_id).emit('order_paid', paidPayload);
+        io.to(`order_${updatedOrder.id}`).emit('order_paid', paidPayload);
+    }
+
     if (restaurant?.user_id) {
         await notificationService.sendNotification({
             userId: restaurant.user_id,
             title: "New Paid Order! 🔥",
-            body: `Order #${updatedOrder.ticket_number} has been paid. Please confirm and start preparing.`,
+            body: `Order #${updatedOrder.ticket_number} has been paid. Please confirm and prepare within ${prepTime}.`,
             type: "ORDER_UPDATE",
             targetId: updatedOrder.id,
             io: io
@@ -167,10 +221,13 @@ const lockOrderEscrow = async (existingOrder, io) => {
             select: { user_id: true }
         });
         if (customer?.user_id) {
+            if (io) {
+                io.to(`customer_${customer.user_id}`).emit('order_paid', paidPayload);
+            }
             await notificationService.sendNotification({
                 userId: customer.user_id,
                 title: "Payment Confirmed! ✅",
-                body: `We received your payment for Order #${updatedOrder.ticket_number}. Waiting for the kitchen to confirm.`,
+                body: `We received your payment for Order #${updatedOrder.ticket_number}. Waiting for the kitchen to confirm (est. ${prepTime}).`,
                 type: "ORDER_UPDATE",
                 targetId: updatedOrder.id,
                 io: io
@@ -193,17 +250,52 @@ const lockOrderEscrow = async (existingOrder, io) => {
     return updatedOrder;
 };
 
-const markOrderPaymentFailed = async (depositId) => {
+// Keep order in PENDING state so the customer can see the failure reason and retry payment
+// without the order being permanently auto-cancelled.
+const markOrderPaymentFailed = async (depositId, failureInfo = {}, io = null) => {
+    const existingOrder = await prisma.order.findUnique({
+        where: { pawapay_reference: depositId }
+    });
+
+    if (!existingOrder || existingOrder.payment_status !== 'PENDING') return null;
+
     const result = await prisma.order.updateMany({
         where: { pawapay_reference: depositId, payment_status: 'PENDING' },
         data: {
-            payment_status: 'FAILED',
-            status: 'CANCELLED'
+            payment_status: 'FAILED'
         }
     });
+
     if (result.count > 0) {
-        console.log(`❌ Payment Failed. Order Cancelled.`);
+        const code = failureInfo?.failureCode || null;
+        const message = failureInfo?.failureMessage || 'Payment failed or was not approved on your phone. Please try again.';
+        console.warn(`⚠️ Payment attempt ${depositId} failed for order ${existingOrder.id} (${code || 'NO_CODE'}): ${message}. Order kept PENDING for retry.`);
+
+        if (io) {
+            const failPayload = {
+                orderId: existingOrder.id,
+                depositId,
+                order_status: existingOrder.status,
+                payment_status: 'FAILED',
+                failure_code: code,
+                failure_message: message,
+                can_retry: true
+            };
+            io.to(`order_${existingOrder.id}`).emit('payment_failed', failPayload);
+            if (existingOrder.customer_id) {
+                const customer = await prisma.customerProfile.findUnique({
+                    where: { id: existingOrder.customer_id },
+                    select: { user_id: true }
+                });
+                if (customer?.user_id) {
+                    io.to(`customer_${customer.user_id}`).emit('payment_failed', failPayload);
+                }
+            }
+        }
+
+        return prisma.order.findUnique({ where: { id: existingOrder.id } });
     }
+    return null;
 };
 
 // ==========================================
@@ -217,23 +309,62 @@ exports.getPaymentStatus = async (req, res) => {
         }
 
         let order = await prisma.order.findUnique({
-            where: { pawapay_reference: depositId }
+            where: { pawapay_reference: depositId },
+            include: {
+                restaurant: { select: { restaurant_name: true, prep_time: true } }
+            }
         });
 
         if (!order) {
             return res.status(404).json({ success: false, message: 'Payment record not found' });
         }
 
+        const io = req.app?.get ? req.app.get('socketio') : null;
+        let pawapayStatus = null;
+        let failureCode = null;
+        let failureMessage = null;
+
         if (order.payment_status === 'PENDING') {
             const remote = await pawaPayService.checkDepositStatus(depositId);
+            pawapayStatus = remote.status || null;
+            failureCode = remote.failureCode || null;
+            failureMessage = remote.failureMessage || null;
+
             if (remote.success && remote.status === 'COMPLETED') {
-                const locked = await lockOrderEscrow(order, req.app?.get('socketio'));
-                order = locked || await prisma.order.findUnique({ where: { id: order.id } });
+                const locked = await lockOrderEscrow(order, io);
+                order = locked
+                    ? { ...locked, restaurant: order.restaurant }
+                    : await prisma.order.findUnique({
+                        where: { id: order.id },
+                        include: { restaurant: { select: { restaurant_name: true, prep_time: true } } }
+                    });
             } else if (remote.success && FAILED_PAWAPAY_STATUSES.includes(remote.status)) {
-                await markOrderPaymentFailed(depositId);
-                order = await prisma.order.findUnique({ where: { id: order.id } });
+                const failed = await markOrderPaymentFailed(depositId, { failureCode, failureMessage }, io);
+                order = failed
+                    ? { ...failed, restaurant: order.restaurant }
+                    : await prisma.order.findUnique({
+                        where: { id: order.id },
+                        include: { restaurant: { select: { restaurant_name: true, prep_time: true } } }
+                    });
+            }
+        } else if (order.payment_status === 'FAILED') {
+            const remote = await pawaPayService.checkDepositStatus(depositId);
+            pawapayStatus = remote.status || null;
+            failureCode = remote.failureCode || null;
+            failureMessage = remote.failureMessage || null;
+            if (remote.success && remote.status === 'COMPLETED') {
+                const locked = await lockOrderEscrow(order, io);
+                order = locked
+                    ? { ...locked, restaurant: order.restaurant }
+                    : await prisma.order.findUnique({
+                        where: { id: order.id },
+                        include: { restaurant: { select: { restaurant_name: true, prep_time: true } } }
+                    });
             }
         }
+
+        const isPaid = ['IN_ESCROW', 'SETTLED'].includes(order.payment_status);
+        const canRetry = order.payment_status === 'FAILED' && ['PENDING', 'CONFIRMED'].includes(order.status);
 
         res.json({
             success: true,
@@ -242,7 +373,14 @@ exports.getPaymentStatus = async (req, res) => {
             ticket_number: order.ticket_number,
             order_status: order.status,
             payment_status: order.payment_status,
-            status: order.payment_status
+            status: order.payment_status,
+            pawapay_status: pawapayStatus,
+            failure_code: failureCode,
+            failure_message: failureMessage,
+            error: order.payment_status === 'FAILED' ? (failureMessage || 'Payment was not completed. Please try again.') : null,
+            can_retry: canRetry,
+            prep_time: order.restaurant?.prep_time || '20-40 min',
+            delivery_otp: isPaid ? order.delivery_otp : null
         });
     } catch (error) {
         console.error("Payment Status Check Error:", error);
@@ -256,12 +394,17 @@ exports.getPaymentStatus = async (req, res) => {
 exports.pawapayWebhook = async (req, res) => {
     try {
         const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : JSON.stringify(req.body || {});
-        const signatureHeader = req.headers?.['x-pawapay-signature'] || req.headers?.['signature'];
-        const sigCheck = pawaPayService.verifyWebhookSignature(rawBody, signatureHeader);
+        const hmacHeader = req.headers?.['x-pawapay-signature'];
+        const hasRfc9421Signature = Boolean(req.headers?.['signature-input'] && req.headers?.['signature']);
 
-        if (sigCheck.enforced && !sigCheck.valid) {
-            console.warn('⚠️ Rejected PawaPay webhook with invalid signature.');
-            return res.status(401).send('Invalid signature');
+        if (hmacHeader || !hasRfc9421Signature) {
+            const sigCheck = pawaPayService.verifyWebhookSignature(rawBody, hmacHeader || req.headers?.['signature']);
+            if (sigCheck.enforced && !sigCheck.valid) {
+                console.warn('⚠️ Rejected PawaPay webhook with invalid signature.');
+                return res.status(401).send('Invalid signature');
+            }
+        } else {
+            console.log('ℹ️ Received PawaPay v2 RFC-9421 signed webhook; proceeding with direct API verification.');
         }
 
         const parsed = typeof req.body === 'object' && !Buffer.isBuffer(req.body)
@@ -285,15 +428,18 @@ exports.pawapayWebhook = async (req, res) => {
                     where: { pawapay_reference: depositId }
                 });
 
-                if (existingOrder && existingOrder.payment_status === 'PENDING') {
-                    // Always re-verify deposit status directly with PawaPay before locking escrow or cancelling
+                if (existingOrder && ['PENDING', 'FAILED'].includes(existingOrder.payment_status)) {
+                    // Always re-verify deposit status directly with PawaPay before locking escrow or marking failed
                     const verified = await pawaPayService.checkDepositStatus(depositId);
                     if (!verified.success || !verified.status) {
                         console.warn(`⚠️ Skipping unverified deposit webhook for ${depositId}: ${verified.error || 'no status'}`);
                     } else if (verified.status === 'COMPLETED') {
                         await lockOrderEscrow(existingOrder, io);
                     } else if (FAILED_PAWAPAY_STATUSES.includes(verified.status)) {
-                        await markOrderPaymentFailed(depositId);
+                        await markOrderPaymentFailed(depositId, {
+                            failureCode: verified.failureCode,
+                            failureMessage: verified.failureMessage
+                        }, io);
                     }
                 }
             }
