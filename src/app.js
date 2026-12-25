@@ -76,7 +76,7 @@ const isOriginAllowed = (origin) => {
   const normalized = normalizeOrigin(origin);
   if (allowedOrigins.includes(normalized)) return true;
   if (/^https?:\/\/([a-z0-9-]+\.)?zamdey\.com$/i.test(normalized)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.run\.app$/i.test(normalized)) return true;
+  if (/^https:\/\/([a-z0-9-]+\.)+run\.app$/i.test(normalized)) return true;
   return false;
 };
 
