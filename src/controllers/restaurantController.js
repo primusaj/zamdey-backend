@@ -171,7 +171,8 @@ exports.getDashboardStats = async (req, res) => {
       prisma.order.count({ 
         where: { 
           restaurant_id: profile.id,
-          status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] } 
+          status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] },
+          payment_status: { in: ['IN_ESCROW', 'SETTLED'] }
         } 
       }),
       prisma.order.count({ 
@@ -230,8 +231,9 @@ exports.getDashboard = async (req, res) => {
     const activeOrders = await prisma.order.findMany({
       where: { 
         restaurant_id: profile.id, 
-        // 🚨 FIX 1: Included ACCEPTED status so orders don't vanish during handover
-        status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] }
+        // Show only paid orders ready for kitchen confirmation, preparation, or handover
+        status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] },
+        payment_status: { in: ['IN_ESCROW', 'SETTLED'] }
       }, 
       include: {
         items: { include: { menu_item: true } },
@@ -284,13 +286,9 @@ exports.updateOrderStatus = async (req, res) => {
         return res.status(400).json({ message: `Cannot update an order that is already ${existingOrder.status}.` });
     }
 
-    if (status === 'CONFIRMED' && existingOrder.payment_status === 'FAILED') {
-        return res.status(400).json({ message: 'Cannot confirm an order whose payment failed.' });
-    }
-
-    if (['PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
+    if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
         if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
-            return res.status(400).json({ message: 'Cannot prepare or dispatch an order before payment is confirmed.' });
+            return res.status(400).json({ message: 'Cannot confirm, prepare, or dispatch an order before payment is confirmed.' });
         }
     }
 
@@ -305,12 +303,8 @@ exports.updateOrderStatus = async (req, res) => {
     if (status === 'CONFIRMED' && existingOrder.customer) {
         await notificationService.sendNotification({
             userId: existingOrder.customer.user_id,
-            title: existingOrder.payment_status === 'PENDING'
-                ? "Order Confirmed! Please Pay 💳"
-                : "Order Confirmed! ✅",
-            body: existingOrder.payment_status === 'PENDING'
-                ? `The kitchen confirmed Order #${order.ticket_number}. Complete payment to start preparation.`
-                : `The kitchen has accepted Order #${order.ticket_number}.`,
+            title: "Order Confirmed! ✅",
+            body: `The kitchen has confirmed Order #${order.ticket_number}.`,
             type: "ORDER_UPDATE",
             targetId: order.id,
             io: io

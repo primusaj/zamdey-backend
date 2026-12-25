@@ -238,31 +238,17 @@ const createOrder = async (req, res) => {
       }
     });
 
-    // 🔔 NOTIFICATION: Alert the Vendor to confirm the new order BEFORE the customer pays
-    const io = req.app?.get ? req.app.get('socketio') : null;
-    if (io) {
-        io.to(`restaurant_${restaurant_id}`).emit('kitchen_wake_up', {
-            orderId: newOrder.id,
-            message: "NEW ORDER! Confirm availability so the customer can pay."
-        });
-        io.to(restaurant_id).emit('kitchen_wake_up', {
-            orderId: newOrder.id,
-            message: "NEW ORDER! Confirm availability so the customer can pay."
-        });
-    }
-
-    if (restProfile) {
-        await notificationService.sendNotification({
-            userId: restProfile.user_id,
-            title: "New Order! 🛒",
-            body: `Order #${newOrder.ticket_number} is waiting for your confirmation before the customer pays.`,
-            type: "ORDER_UPDATE",
-            targetId: newOrder.id,
-            io: io
-        });
-    }
-
-    res.status(201).json({ success: true, orderId: newOrder.id, fee: deliveryFee, total_amount: totalAmount });
+    // Kitchen will be alerted once payment is confirmed in escrow (paymentController.lockOrderEscrow)
+    res.status(201).json({
+      success: true,
+      orderId: newOrder.id,
+      order_id: newOrder.id,
+      fee: deliveryFee,
+      total_amount: totalAmount,
+      status: newOrder.status,
+      payment_status: newOrder.payment_status,
+      payment_required: true
+    });
 
   } catch (error) {
     if (error.statusCode) {
@@ -343,12 +329,15 @@ const formatTrackedOrder = (order) => {
     let showRider = false;
 
     switch (order.status) {
-        case 'PENDING': currentStep = 1; statusLabel = "Waiting for Confirmation"; break;
+        case 'PENDING':
+            currentStep = 1;
+            statusLabel = order.payment_status === 'PENDING'
+                ? "Waiting for Payment"
+                : "Paid — Waiting for Kitchen Confirmation";
+            break;
         case 'CONFIRMED':
             currentStep = 2;
-            statusLabel = order.payment_status === 'PENDING'
-                ? "Confirmed — Waiting for Payment"
-                : "Order Paid — Ready to Prepare";
+            statusLabel = "Order Confirmed by Kitchen";
             break;
         case 'PREPARING': currentStep = 2; statusLabel = "Kitchen is Preparing"; break;
         case 'READY_FOR_PICKUP': currentStep = 3; statusLabel = "Finding a nearby Rider..."; break;
@@ -518,13 +507,9 @@ const updateStatus = async (req, res) => {
         return res.status(400).json({ error: `Cannot update an order that is already ${existingOrder.status}.` });
     }
 
-    if (status === 'CONFIRMED' && existingOrder.payment_status === 'FAILED') {
-        return res.status(400).json({ error: "Cannot confirm an order whose payment failed." });
-    }
-
-    if (['PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
+    if (['CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP'].includes(status)) {
         if (!['IN_ESCROW', 'SETTLED'].includes(existingOrder.payment_status)) {
-            return res.status(400).json({ error: "Cannot prepare or dispatch an order before payment is confirmed." });
+            return res.status(400).json({ error: "Cannot confirm, prepare, or dispatch an order before payment is confirmed." });
         }
     }
 
@@ -563,9 +548,7 @@ const updateStatus = async (req, res) => {
     if (updated.customer) {
         let msg = `Your order is now ${status.replace(/_/g, ' ')}.`;
         if (status === 'CONFIRMED') {
-            msg = updated.payment_status === 'PENDING'
-                ? `The kitchen confirmed your order! Complete payment to start preparation.`
-                : `The kitchen has accepted your order!`;
+            msg = `The kitchen has confirmed your order!`;
         }
         if (status === 'PREPARING') msg = `The kitchen is preparing your food now.`;
         if (status === 'READY_FOR_PICKUP') msg = `Your food is ready! Looking for a nearby rider.`;

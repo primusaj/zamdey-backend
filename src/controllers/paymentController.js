@@ -37,10 +37,9 @@ exports.initiatePayment = async (req, res) => {
             return res.status(400).json({ error: "Order is already paid" });
         }
 
-        if (order.status !== 'CONFIRMED') {
+        if (!['PENDING', 'CONFIRMED'].includes(order.status)) {
             return res.status(400).json({
-                error: "Waiting for the restaurant to confirm your order before payment.",
-                awaitingConfirmation: order.status === 'PENDING'
+                error: "This order is no longer eligible for payment."
             });
         }
 
@@ -88,7 +87,7 @@ exports.initiatePayment = async (req, res) => {
             where: {
                 id: order_id,
                 payment_status: 'PENDING',
-                status: 'CONFIRMED',
+                status: { in: ['PENDING', 'CONFIRMED'] },
                 pawapay_reference: order.pawapay_reference
             },
             data: { pawapay_reference: paymentResult.depositId }
@@ -134,15 +133,17 @@ const lockOrderEscrow = async (existingOrder, io) => {
     console.log(`✅ Escrow Locked. Order status preserved (${updatedOrder.status}). OTP preserved/generated: ${updatedOrder.delivery_otp}`);
 
     if (io) {
-        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', {
+        const wakePayload = {
             orderId: updatedOrder.id,
-            message: "ORDER PAID! Ready to Start Preparing!"
-        });
-
-        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', {
-            orderId: updatedOrder.id,
-            message: "ORDER PAID! Ready to Start Preparing!"
-        });
+            ticketNumber: updatedOrder.ticket_number,
+            status: updatedOrder.status,
+            paymentStatus: updatedOrder.payment_status,
+            message: "NEW PAID ORDER! Confirm availability and start preparing."
+        };
+        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('kitchen_wake_up', wakePayload);
+        io.to(updatedOrder.restaurant_id).emit('kitchen_wake_up', wakePayload);
+        io.to(`restaurant_${updatedOrder.restaurant_id}`).emit('order_paid', wakePayload);
+        io.to(updatedOrder.restaurant_id).emit('order_paid', wakePayload);
     }
 
     const restaurant = await prisma.restaurantProfile.findUnique({
@@ -152,12 +153,29 @@ const lockOrderEscrow = async (existingOrder, io) => {
     if (restaurant?.user_id) {
         await notificationService.sendNotification({
             userId: restaurant.user_id,
-            title: "Payment Received! Start Preparing 🔥",
-            body: `Order #${updatedOrder.ticket_number} has been paid and is ready to prepare.`,
+            title: "New Paid Order! 🔥",
+            body: `Order #${updatedOrder.ticket_number} has been paid. Please confirm and start preparing.`,
             type: "ORDER_UPDATE",
             targetId: updatedOrder.id,
             io: io
         });
+    }
+
+    if (updatedOrder.customer_id) {
+        const customer = await prisma.customerProfile.findUnique({
+            where: { id: updatedOrder.customer_id },
+            select: { user_id: true }
+        });
+        if (customer?.user_id) {
+            await notificationService.sendNotification({
+                userId: customer.user_id,
+                title: "Payment Confirmed! ✅",
+                body: `We received your payment for Order #${updatedOrder.ticket_number}. Waiting for the kitchen to confirm.`,
+                type: "ORDER_UPDATE",
+                targetId: updatedOrder.id,
+                io: io
+            });
+        }
     }
 
     const admins = await prisma.user.findMany({ where: { role: 'ADMIN' } });
@@ -165,8 +183,9 @@ const lockOrderEscrow = async (existingOrder, io) => {
         await notificationService.sendNotification({
             userId: admin.id,
             title: "🛒 Order Paid",
-            body: `Order #${updatedOrder.ticket_number} has been paid and is ready to prepare.`,
+            body: `Order #${updatedOrder.ticket_number} has been paid and sent to the kitchen for confirmation.`,
             type: "SYSTEM_ALERT",
+            targetId: updatedOrder.id,
             io: io
         });
     }
