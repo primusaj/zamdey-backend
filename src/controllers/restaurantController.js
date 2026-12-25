@@ -171,7 +171,7 @@ exports.getDashboardStats = async (req, res) => {
       prisma.order.count({ 
         where: { 
           restaurant_id: profile.id,
-          status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] },
+          status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'RIDER_ASSIGNED', 'ACCEPTED'] },
           payment_status: { in: ['IN_ESCROW', 'SETTLED'] }
         } 
       }),
@@ -232,7 +232,7 @@ exports.getDashboard = async (req, res) => {
       where: { 
         restaurant_id: profile.id, 
         // Show only paid orders ready for kitchen confirmation, preparation, or handover
-        status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'ACCEPTED'] },
+        status: { in: ['PENDING', 'CONFIRMED', 'PREPARING', 'READY_FOR_PICKUP', 'RIDER_ASSIGNED', 'ACCEPTED'] },
         payment_status: { in: ['IN_ESCROW', 'SETTLED'] }
       }, 
       include: {
@@ -499,17 +499,22 @@ exports.addMenuItem = async (req, res) => {
         imageUrl = await saveUploadedFile(req.file, req); 
     } else if (req.body.image_url && typeof req.body.image_url === 'string') {
         imageUrl = req.body.image_url; 
+    } else if (req.body.image && typeof req.body.image === 'string') {
+        imageUrl = req.body.image;
     }
     
     if (!name || !price) return res.status(400).json({ message: "Item Name and Price are required" });
 
     const priceFloat = parseFloat(price);
+    if (!Number.isFinite(priceFloat) || priceFloat < 0) {
+      return res.status(400).json({ message: "Invalid price value" });
+    }
     const promoFloat = promo_price && promo_price !== 'null' ? parseFloat(promo_price) : null;
     const isPopularBool = is_popular === 'true' || is_popular === true;
     
     let parsedTags = [];
     try {
-        if (tags) parsedTags = JSON.parse(tags);
+        if (tags) parsedTags = typeof tags === 'string' ? JSON.parse(tags) : tags;
     } catch (e) {
         console.log("Failed to parse tags string:", tags);
     }
@@ -517,6 +522,7 @@ exports.addMenuItem = async (req, res) => {
     const profile = await prisma.restaurantProfile.findUnique({
       where: { user_id: userId }
     });
+    if (!profile) return res.status(404).json({ message: "Restaurant profile not found" });
 
     const newItem = await prisma.menuItem.create({
       data: {
@@ -526,14 +532,17 @@ exports.addMenuItem = async (req, res) => {
         promo_price: promoFloat,
         description: description || "",
         category: category || "General",
-        tags: parsedTags,
+        tags: Array.isArray(parsedTags) ? parsedTags : [],
         is_popular: isPopularBool,
         image_url: imageUrl,
         is_available: true
       }
     });
 
-    res.status(201).json(newItem);
+    res.status(201).json({
+      ...newItem,
+      image_url: resolveMediaUrl(newItem.image_url, req)
+    });
   } catch (error) {
     console.error("Upload Error:", error);
     res.status(500).json({ message: "Failed to add item" });
@@ -563,18 +572,31 @@ exports.updateMenuItem = async (req, res) => {
     let imageUrl = existingItem.image_url; 
     if (req.file) {
         imageUrl = await saveUploadedFile(req.file, req); 
-    } else if (req.body.image_url && typeof req.body.image_url === 'string') {
+    } else if (req.body.image_url !== undefined && typeof req.body.image_url === 'string') {
         imageUrl = req.body.image_url; 
+    } else if (req.body.image !== undefined && typeof req.body.image === 'string') {
+        imageUrl = req.body.image;
     }
 
-    const priceFloat = parseFloat(price);
-    const promoFloat = promo_price && promo_price !== 'null' ? parseFloat(promo_price) : null;
-    const isPopularBool = is_popular === 'true' || is_popular === true;
+    const parsedPrice = price !== undefined && price !== '' ? parseFloat(price) : NaN;
+    const resolvedPrice = Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : existingItem.price;
+    const resolvedPromo = promo_price === undefined
+      ? existingItem.promo_price
+      : (promo_price === null || promo_price === '' || promo_price === 'null'
+          ? null
+          : (Number.isFinite(parseFloat(promo_price)) ? parseFloat(promo_price) : existingItem.promo_price));
+    const isPopularBool = is_popular !== undefined
+      ? (is_popular === 'true' || is_popular === true)
+      : existingItem.is_popular;
+    const isAvailableBool = req.body.is_available !== undefined
+      ? (req.body.is_available === true || req.body.is_available === 'true')
+      : existingItem.is_available;
     
     let parsedTags = existingItem.tags;
     try {
         if (tags) {
-             parsedTags = typeof tags === 'string' ? JSON.parse(tags) : tags;
+             const candidate = typeof tags === 'string' ? JSON.parse(tags) : tags;
+             if (Array.isArray(candidate)) parsedTags = candidate;
         }
     } catch (e) {
         console.log("Failed to parse tags:", tags);
@@ -584,14 +606,14 @@ exports.updateMenuItem = async (req, res) => {
       where: { id },
       data: {
         name: name || existingItem.name,
-        price: priceFloat || existingItem.price,
-        promo_price: promoFloat,
-        description: description || existingItem.description,
+        price: resolvedPrice,
+        promo_price: resolvedPromo,
+        description: description !== undefined ? description : existingItem.description,
         category: category || existingItem.category,
         tags: parsedTags,
         is_popular: isPopularBool,
         image_url: imageUrl,
-        is_available: req.body.is_available !== undefined ? req.body.is_available : existingItem.is_available
+        is_available: isAvailableBool
       }
     });
 
@@ -607,7 +629,17 @@ exports.updateMenuItem = async (req, res) => {
 
 exports.deleteMenuItem = async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?.userId;
     const { id } = req.params;
+    const profile = await prisma.restaurantProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: "Profile not found" });
+
+    const item = await prisma.menuItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ message: "Item not found" });
+    if (item.restaurant_id !== profile.id) {
+      return res.status(403).json({ message: "Unauthorized to delete this item" });
+    }
+
     await prisma.$transaction(async (tx) => {
       await tx.orderItem.deleteMany({ where: { menu_item_id: id } });
       await tx.menuItem.delete({ where: { id } });
@@ -621,8 +653,16 @@ exports.deleteMenuItem = async (req, res) => {
 
 exports.toggleItemStatus = async (req, res) => {
   try {
+    const userId = req.user?.id || req.user?.userId;
     const { id } = req.params;
+    const profile = await prisma.restaurantProfile.findUnique({ where: { user_id: userId } });
+    if (!profile) return res.status(404).json({ message: "Profile not found" });
+
     const item = await prisma.menuItem.findUnique({ where: { id } });
+    if (!item) return res.status(404).json({ message: "Item not found" });
+    if (item.restaurant_id !== profile.id) {
+      return res.status(403).json({ message: "Unauthorized to update this item" });
+    }
     
     const updated = await prisma.menuItem.update({
       where: { id },

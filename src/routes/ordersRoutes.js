@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const orderController = require('../controllers/orderController');
-const { verifyToken: strictAuth, optionalAuth } = require('../middleware/authMiddleware');
+const { verifyToken: strictAuth, optionalAuth, restrictTo } = require('../middleware/authMiddleware');
 
 // ==========================================
 // 🛠️ 3. THE TITANIUM CRASH PREVENTER
@@ -42,7 +42,7 @@ router.post('/:id/accept', strictAuth, safe('acceptOrderBroadcast'));
 router.post('/:id/handshake', strictAuth, safe('processPickupHandshake'));
 
 // 3. Admin Fail-safe: Unassign ghosting riders
-router.post('/:id/override', strictAuth, safe('adminForceUnassignRider'));
+router.post('/:id/override', strictAuth, restrictTo('ADMIN'), safe('adminForceUnassignRider'));
 
 // 4. Final Customer Delivery
 router.post('/:id/verify-delivery', strictAuth, safe('verifyDelivery'));

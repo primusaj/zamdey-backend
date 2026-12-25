@@ -151,7 +151,13 @@ exports.createPromotion = async (req, res) => {
             include: { restaurant: { select: { restaurant_name: true } } }
         });
 
-        res.status(201).json({ success: true, promotion: newPromo });
+        res.status(201).json({
+            success: true,
+            promotion: {
+                ...newPromo,
+                image_url: resolveMediaUrl(newPromo.image_url, req)
+            }
+        });
     } catch (error) {
         console.error("Create Promo Error:", error);
         res.status(500).json({ success: false, message: "Failed to create promotion" });
@@ -188,7 +194,13 @@ exports.updatePromotion = async (req, res) => {
             include: { restaurant: { select: { restaurant_name: true } } }
         });
 
-        res.json({ success: true, promotion: updatedPromo });
+        res.json({
+            success: true,
+            promotion: {
+                ...updatedPromo,
+                image_url: resolveMediaUrl(updatedPromo.image_url, req)
+            }
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: "Failed to update promotion" });
     }

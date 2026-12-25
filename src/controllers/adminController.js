@@ -159,8 +159,8 @@ exports.getAllOrders = async (req, res) => {
       orderBy: { created_at: 'desc' },
       include: {
         customer: { include: { user: { select: { full_name: true, phone: true } } } }, 
-        restaurant: { select: { restaurant_name: true } },
-        rider: { include: { user: { select: { full_name: true } } } }
+        restaurant: { select: { restaurant_name: true, phone: true, zone_id: true } },
+        rider: { include: { user: { select: { full_name: true, phone: true } } } }
       }
     });
     res.json(orders);
